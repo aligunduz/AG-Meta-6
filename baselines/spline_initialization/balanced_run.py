@@ -3,6 +3,7 @@ import argparse
 import csv
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +62,25 @@ class DatasetEpisodes:
         return self.sample(key, rng, device)
 
 
+def root_batch(data, train_keys, seed, step, batch_size, device):
+    episodes = []
+    for j in range(batch_size):
+        pos = (step - 1) * batch_size + j
+        cycle, index = divmod(pos, len(train_keys))
+        key = stream(seed, "root dataset order", cycle).permutation(train_keys)[index]
+        episodes.append(data.sample(str(key), stream(seed, "root episode", pos), device))
+    return episodes
+
+
+def domain_center(encoder, data, cfg, splits, domain, seed, device):
+    vectors = []
+    for i in range(cfg["knot_episodes"]):
+        key = splits[domain]["train"][i % 2]
+        support, _, _ = data.sample(key, stream(seed, "knot", domain, i), device)
+        vectors.append(embedding(encoder, support))
+    return torch.from_numpy(np.mean(vectors, axis=0))
+
+
 def train_model_family(root, data, cfg, roles, splits, out, seed, device, report):
     domains = roles["source"]
     batch_size = cfg["episodes_per_update"]
@@ -70,12 +90,7 @@ def train_model_family(root, data, cfg, roles, splits, out, seed, device, report
             raise ValueError("Root validation and final checkpoints must end on a complete training-dataset cycle.")
 
     def root_step(model, optimizer, step):
-        episodes = []
-        for j in range(batch_size):
-            pos = (step - 1) * batch_size + j
-            cycle, index = divmod(pos, len(train_keys))
-            key = stream(seed, "root dataset order", cycle).permutation(train_keys)[index]
-            episodes.append(data.sample(str(key), stream(seed, "root episode", pos), device))
+        episodes = root_batch(data, train_keys, seed, step, batch_size, device)
         return optimize_episodes(model, optimizer, episodes, cfg)
 
     def validate(model):
@@ -107,12 +122,8 @@ def train_model_family(root, data, cfg, roles, splits, out, seed, device, report
             loss = optimize_episodes(model, optimizer, warm_batch(data, cfg, splits, domain, step, seed, device), cfg)
             if step == 0 or (step + 1) % 10 == 0:
                 report({"anchor/domain": domain, "anchor/update": step + 1, "anchor/query_loss": loss})
-        vectors = []
-        for i in range(cfg["knot_episodes"]):
-            key = splits[domain]["train"][i % 2]
-            support, _, _ = data.sample(key, stream(seed, "knot", domain, i), device)
-            vectors.append(embedding(root, support))
-        save_state(path, {"model": model.state_dict(), "knot": torch.from_numpy(np.mean(vectors, axis=0))})
+        knot = domain_center(root, data, cfg, splits, domain, seed, device)
+        save_state(path, {"model": model.state_dict(), "knot": knot})
 
     train_pooled(root, data, cfg, domains, splits, out, seed, device, report)
 
@@ -193,12 +204,29 @@ def compare_control(model, data, cfg, domains, out, seed, device, phase):
     references = ["root", "own", POOLED] if validation else ["root", POOLED]
     arms = [*references[:-1], control, POOLED]
     params = dict(model.named_parameters())
+    def for_domain(domain):
+        def score(support, query):
+            return {control: classify(model, params, support, query, cfg)}, {}
+        return score
+
+    return compare_saved_episodes(data, cfg, domains, out, seed, device, phase,
+                                  {control: references}, arms, for_domain, legacy_control=control)
+
+
+def compare_saved_episodes(data, cfg, domains, out, seed, device, phase, comparisons,
+                           arms, for_domain, progress=None, extra_csv=None, legacy_control=None):
+    validation = phase == "dataset_validation"
     rows, results = [], {}
     source = out / f"{phase}_episodes.csv"
-    with source.open(newline="") as handle:
-        reader = csv.DictReader(handle)
+    with ExitStack() as files:
+        reader = csv.DictReader(files.enter_context(source.open(newline="")))
+        extra_reader = None
+        if extra_csv is not None:
+            extra_name, path = extra_csv
+            extra_reader = csv.DictReader(files.enter_context(path.open(newline="")))
         for domain in domains:
             rng = stream(seed, "paired evaluation", phase, domain)
+            score_episode = for_domain(domain)
             scores = {arm: [] for arm in arms}
             for index in range(cfg["evaluation_episodes"]):
                 row = next(reader, None)
@@ -210,8 +238,17 @@ def compare_control(model, data, cfg, domains, out, seed, device, phase):
                     saved = row[key] if key == "dataset" else json.loads(row[key])
                     if meta[key] != saved:
                         raise ValueError(f"Episode mismatch at {location}: {key}")
-                loss, accuracy = classify(model, params, support, query, cfg)
-                row[f"{control}_acc"], row[f"{control}_loss"] = accuracy, loss.item()
+                if extra_reader is not None:
+                    extra = next(extra_reader, None)
+                    keys = ("role", "domain", "episode", "dataset", "classes", "support", "query")
+                    if extra is None or any(extra[k] != row[k] for k in keys):
+                        raise ValueError(f"Pooled-control episode mismatch at {location}")
+                    for metric in ("acc", "loss"):
+                        key = f"{extra_name}_{metric}"
+                        row[key] = extra[key]
+                measured, details = score_episode(support, query)
+                for arm, (loss, accuracy) in measured.items():
+                    row[f"{arm}_acc"], row[f"{arm}_loss"] = accuracy, loss.item()
                 record = {k: row[k] for k in ("role", "domain", "episode", "dataset", "classes", "support", "query")}
                 for arm in arms:
                     for metric in ("acc", "loss"):
@@ -220,13 +257,20 @@ def compare_control(model, data, cfg, domains, out, seed, device, phase):
                         if not np.isfinite(record[key]):
                             raise ValueError(f"Non-finite {key} at {location}")
                     scores[arm].append(record[f"{arm}_acc"])
+                record.update(details)
                 rows.append(record)
+                if progress and (index == 0 or (index + 1) % 10 == 0 or index + 1 == cfg["evaluation_episodes"]):
+                    progress({"phase": phase, "domain": domain, "episodes_done": index + 1,
+                              "episodes_total": cfg["evaluation_episodes"]})
             results[domain] = {
                 "accuracy_pct": {arm: float(np.mean(values)) for arm, values in scores.items()},
                 "paired_difference_pp": {
-                    ref: paired_difference(scores[control], scores[ref], stream(seed, "bootstrap", domain, control, ref))
-                    for ref in references},
+                    (ref if legacy_control else f"{arm}_minus_{ref}"): paired_difference(
+                        scores[arm], scores[ref], stream(seed, "bootstrap", domain, arm, ref))
+                    for arm, references in comparisons.items() for ref in references},
             }
+        if extra_reader is not None and next(extra_reader, None) is not None:
+            raise ValueError(f"Unexpected extra episodes in {extra_csv[1]}")
         if next(reader, None) is not None:
             raise ValueError(f"Unexpected extra episodes in {source}")
     macro = {arm: float(np.mean([item["accuracy_pct"][arm] for item in results.values()])) for arm in arms}
@@ -251,7 +295,10 @@ def run_control(root, folder, cfg, roles, splits, out, seed, device, report):
     test_data = DatasetEpisodes(folder, cfg, splits, test=True)
     comparisons["test"] = compare_control(root, test_data, cfg, roles["test"], out, seed, device, "test")
 
-    dest = out / control
+    save_comparisons(out / control, comparisons, control, report)
+
+
+def save_comparisons(dest, comparisons, control, report):
     dest.mkdir(exist_ok=True)
     for phase, (rows, summary) in comparisons.items():
         path = dest / f"{phase}_episodes.csv"
@@ -265,7 +312,8 @@ def run_control(root, folder, cfg, roles, splits, out, seed, device, report):
         for domain, item in summary["domains"].items():
             metrics = {f"{phase}/{domain}/{arm}": score for arm, score in item["accuracy_pct"].items()}
             for ref, diff in item["paired_difference_pp"].items():
-                metrics[f"{phase}/{domain}/{control}_minus_{ref}_pp"] = diff["mean_pp"]
+                name = f"{control}_minus_{ref}" if control else ref
+                metrics[f"{phase}/{domain}/{name}_pp"] = diff["mean_pp"]
             report(metrics)
         report({f"{phase}/macro/{arm}": score for arm, score in summary["macro_accuracy_pct"].items()})
 
@@ -279,6 +327,7 @@ def main():
     parser.add_argument("--shot", type=int, choices=[1, 5], default=5)
     parser.add_argument("--seed", type=int, default=93)
     parser.add_argument("--stage", choices=["train", "test", "pooled_control"], default="train")
+    parser.add_argument("--spline-encoder", choices=["root", "protonet"], default="root")
     parser.add_argument("--wandb", action="store_true")
     args = parser.parse_args()
     cfg = json.loads(args.config.read_text())
@@ -295,7 +344,11 @@ def main():
     test = args.stage == "test"
     name = f"fold{args.fold}_{args.shot}shot_seed{args.seed}"
     out = args.output / PROTOCOL / name
-    if test and not (out / "dataset_validation_summary.json").exists():
+    proto = args.spline_encoder == "protonet" and args.stage != "pooled_control"
+    if proto:
+        from protonet_map import PREFIX, check_inputs, prepare_map, domain_scorer, map_methods
+        check_inputs(out, roles["source"], test)
+    if test and not proto and not (out / "dataset_validation_summary.json").exists():
         raise FileNotFoundError(f"Complete the training and validation stage first: {out}")
     if args.stage == "pooled_control":
         for filename in ("protocol.json", "root.pt", "dataset_validation_episodes.csv", "test_episodes.csv"):
@@ -311,8 +364,10 @@ def main():
     run = None
     if args.wandb:
         import wandb
-        run = wandb.init(project="ag-meta-6-spline-initialization", name=f"{PROTOCOL}_{name}_{args.stage}",
-                         config={"protocol": PROTOCOL, "seed": args.seed, "fold": args.fold, "split": splits, **cfg})
+        variant = "_protonet_map" if proto else ""
+        extra_config = {"spline_encoder": "protonet", "phase": args.stage} if proto else {}
+        run = wandb.init(project="ag-meta-6-spline-initialization", name=f"{PROTOCOL}_{name}{variant}_{args.stage}",
+                         config={"protocol": PROTOCOL, "seed": args.seed, "fold": args.fold, "split": splits, **cfg, **extra_config})
 
     def report(metrics):
         print(metrics, flush=True)
@@ -324,6 +379,29 @@ def main():
             run_control(root, args.data, cfg, roles, splits, out, args.seed, device, report)
             return
         data = DatasetEpisodes(args.data, cfg, splits, test)
+        if proto:
+            encoder, centers = prepare_map(root, data, cfg, roles["source"], splits, out, args.seed,
+                                          device, test, report, root_batch, domain_center)
+            phase = "test" if test else "dataset_validation"
+            domains = roles["test"] if test else roles["source"]
+            scorer = domain_scorer(root.eval(), encoder, centers, out, device, cfg)
+            methods = map_methods(cfg)
+            shared = ["root", "uniform"]
+            if not test:
+                shared.append("own")
+            budget_control = control_name(cfg)
+            control_csv = out / budget_control / f"{phase}_episodes.csv"
+            extra_csv = None
+            if control_csv.is_file():
+                shared.append(budget_control)
+                extra_csv = (budget_control, control_csv)
+            shared.append(POOLED)
+            comparisons = {PREFIX + method: [method, *shared] for method in methods}
+            arms = [*shared, *methods, *comparisons]
+            comparison = compare_saved_episodes(data, cfg, domains, out, args.seed, device, phase,
+                                                comparisons, arms, scorer, progress=report, extra_csv=extra_csv)
+            save_comparisons(out / "protonet_map", {phase: comparison}, None, report)
+            return
         save_json(out / f"{args.stage}_classes.json", data.album.classes, match=True)
         if test:
             root.load_state_dict(torch.load(out / "root.pt", map_location=device, weights_only=True)["model"])
