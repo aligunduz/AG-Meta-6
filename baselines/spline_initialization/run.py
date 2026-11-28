@@ -50,11 +50,15 @@ def check_protocol(out, cfg, fold, seed, roles):
 
 
 def train_update(model, optimizer, album, domains, cfg, rng, device):
+    batches = (album.episode(str(rng.choice(domains)), "train", rng, device)
+               for _ in range(cfg["episodes_per_update"]))
+    return optimize_episodes(model, optimizer, batches, cfg)
+
+
+def optimize_episodes(model, optimizer, batches, cfg):
     optimizer.zero_grad(set_to_none=True)
     total = 0.0
-    for _ in range(cfg["episodes_per_update"]):
-        domain = str(rng.choice(domains))
-        support, query, _ = album.episode(domain, "train", rng, device)
+    for support, query, _ in batches:
         loss, _ = classify(model, dict(model.named_parameters()), support, query, cfg, training=True)
         (loss / cfg["episodes_per_update"]).backward()
         total += loss.item()
@@ -73,7 +77,13 @@ def validation_accuracy(model, cfg, roles, album, seed, device):
     return float(np.mean(scores))
 
 
-def train_root(model, cfg, roles, album, out, seed, device, report):
+def train_root(model, cfg, roles, album, out, seed, device, report, *, update_step=None, validate=None):
+    if validate is None:
+        def validate(model):
+            return validation_accuracy(model, cfg, roles, album, seed, device)
+    if update_step is None:
+        def update_step(model, optimizer, step):
+            return train_update(model, optimizer, album, roles["source"], cfg, stream(seed, "root", step), device)
     best_path = out / "root.pt"
     progress = out / "root_progress.pt"
     curve_path = out / "root_curve.json"
@@ -97,19 +107,19 @@ def train_root(model, cfg, roles, album, out, seed, device, report):
             selected = torch.load(best_path, map_location="cpu", weights_only=True)
             known = {selected["step"]: selected["validation_pct"]}
             if start not in known:
-                known[start] = validation_accuracy(model, cfg, roles, album, seed, device)
+                known[start] = validate(model)
             history = [{"step": s, "validation_pct": known.get(s)}
                        for s in range(1, start + 1) if s % cfg["validate_every"] == 0 or s == start]
             del selected
             save_state(progress, {**saved, "history": history})
         del saved
     for step in range(start + 1, cfg["root_updates"] + 1):
-        loss = train_update(model, optimizer, album, roles["source"], cfg, stream(seed, "root", step), device)
+        loss = update_step(model, optimizer, step)
         if step % cfg["validate_every"] and step != cfg["root_updates"]:
             if step == 1 or step % 10 == 0:
                 report({"root_step": step, "query_loss": loss})
             continue
-        accuracy = validation_accuracy(model, cfg, roles, album, seed, device)
+        accuracy = validate(model)
         history.append({"step": step, "validation_pct": accuracy})
         if accuracy > best:
             best = accuracy
@@ -170,7 +180,9 @@ def paired_difference(a, b, rng):
     return {"mean_pp": float(delta.mean()), "ci95_pp": np.quantile(samples, [0.025, 0.975]).tolist()}
 
 
-def evaluate_domain(root, album, cfg, phase, domain, bank, knots, matched, writer, seed, device, report):
+def evaluate_domain(root, album, cfg, phase, domain, bank, knots, matched, writer, seed, device, report,
+                    matched_name="root_matched"):
+    has_own_anchor = phase in ("source", "dataset_validation")
     retained = [name for name in bank if name != domain]
     coordinates = np.stack([knots[name] for name in retained])
     fits = {}
@@ -178,13 +190,13 @@ def evaluate_domain(root, album, cfg, phase, domain, bank, knots, matched, write
         fits[f"spline_d{d}"] = Spline(coordinates, d)
         fits[f"affine_d{d}"] = Affine(coordinates, d)
 
-    fixed = {"root": dict(root.named_parameters()), "root_matched": matched,
+    fixed = {"root": dict(root.named_parameters()), matched_name: matched,
              "uniform": mix(bank, retained, np.full(len(retained), 1 / len(retained)))}
-    if phase == "source":
+    if has_own_anchor:
         fixed["own"] = bank[domain]
     scores = {arm: [] for arm in [*fixed, "nearest", *fits]}
     weight_stats = {arm: [] for arm in fits}
-    pool = "diagnostic" if phase == "source" else "outer"
+    pool = "diagnostic" if has_own_anchor else "outer"
     rng = stream(seed, "paired evaluation", phase, domain)
     print(f"Evaluating {phase}/{domain}: {cfg['evaluation_episodes']} paired episodes", flush=True)
     for index in range(cfg["evaluation_episodes"]):
@@ -217,11 +229,11 @@ def evaluate_domain(root, album, cfg, phase, domain, bank, knots, matched, write
                     "episodes_total": cfg["evaluation_episodes"],
                     f"{phase}_{domain}/running_root_acc_pct": float(np.mean(scores["root"]))})
 
-    comparisons = [(arm, reference) for arm in scores for reference in ("root", "root_matched")
+    comparisons = [(arm, reference) for arm in scores for reference in ("root", matched_name)
                    if arm != reference]
     for d in cfg["spline_dimensions"]:
         comparisons.append((f"spline_d{d}", "uniform"))
-        if phase == "source":
+        if has_own_anchor:
             comparisons.append((f"spline_d{d}", "own"))
     item = {"role": phase, "episodes": cfg["evaluation_episodes"],
             "accuracy_pct": {arm: float(np.mean(values)) for arm, values in scores.items()},
