@@ -10,7 +10,7 @@ import torch
 
 from episodes import Album, stream
 from learner import classify, embedding, new_encoder
-from run import evaluate_domain, optimize_episodes, save_json, save_state, train_root
+from run import evaluate_domain, paired_difference, optimize_episodes, save_json, save_state, train_root
 
 
 PROTOCOL = "balanced_dataset_holdout_v1"
@@ -96,13 +96,6 @@ def train_model_family(root, data, cfg, roles, splits, out, seed, device, report
     train_root(root, cfg, roles, data, out, seed, device, report, update_step=root_step, validate=validate)
     root.eval()
 
-    def warm_batch(domain, step):
-        keys = splits[domain]["train"]
-        for j in range(batch_size):
-            pos = step * batch_size + j
-            key = keys[pos % len(keys)]
-            yield data.sample(key, stream(seed, "warmup episode", domain, pos), device)
-
     for domain in domains:
         path = out / f"anchor_{domain}.pt"
         if path.exists():
@@ -111,7 +104,7 @@ def train_model_family(root, data, cfg, roles, splits, out, seed, device, report
         model.load_state_dict(root.state_dict())
         optimizer = torch.optim.Adam(model.parameters(), lr=cfg["outer_lr"])
         for step in range(cfg["anchor_updates"]):
-            loss = optimize_episodes(model, optimizer, warm_batch(domain, step), cfg)
+            loss = optimize_episodes(model, optimizer, warm_batch(data, cfg, splits, domain, step, seed, device), cfg)
             if step == 0 or (step + 1) % 10 == 0:
                 report({"anchor/domain": domain, "anchor/update": step + 1, "anchor/query_loss": loss})
         vectors = []
@@ -121,8 +114,28 @@ def train_model_family(root, data, cfg, roles, splits, out, seed, device, report
             vectors.append(embedding(root, support))
         save_state(path, {"model": model.state_dict(), "knot": torch.from_numpy(np.mean(vectors, axis=0))})
 
+    train_pooled(root, data, cfg, domains, splits, out, seed, device, report)
+
+
+def control_name(cfg):
+    return f"root_pooled_{cfg['anchor_updates'] * cfg['episodes_per_update']}"
+
+
+def warm_batch(data, cfg, splits, domain, step, seed, device):
+    batch_size = cfg["episodes_per_update"]
+    keys = splits[domain]["train"]
+    for j in range(batch_size):
+        pos = step * batch_size + j
+        key = keys[pos % len(keys)]
+        yield data.sample(key, stream(seed, "warmup episode", domain, pos), device)
+
+
+def train_pooled(root, data, cfg, domains, splits, out, seed, device, report, *, prefix_only=False):
+    batch_size = cfg["episodes_per_update"]
     path = out / f"{POOLED}.pt"
-    if path.exists():
+    control = out / f"{control_name(cfg)}.pt"
+    prefix_only = prefix_only or path.exists()
+    if control.exists() and prefix_only:
         return
     model = new_encoder(device)
     model.load_state_dict(root.state_dict())
@@ -130,10 +143,14 @@ def train_model_family(root, data, cfg, roles, splits, out, seed, device, report
     completed = 0
     for step in range(cfg["anchor_updates"]):
         for domain in stream(seed, "pooled order", step).permutation(domains).tolist():
-            loss = optimize_episodes(model, optimizer, warm_batch(domain, step), cfg)
+            loss = optimize_episodes(model, optimizer, warm_batch(data, cfg, splits, domain, step, seed, device), cfg)
             completed += 1
             if completed == 1 or completed % 10 == 0:
                 report({"pooled/update": completed, "pooled/query_loss": loss})
+            if completed == cfg["anchor_updates"]:
+                save_state(control, {"model": model.state_dict(), "extra_episodes": completed * batch_size})
+                if prefix_only:
+                    return
     save_state(path, {"model": model.state_dict(), "extra_episodes": completed * batch_size})
 
 
@@ -170,6 +187,89 @@ def evaluate(root, data, cfg, roles, out, seed, device, test, report):
     report({f"{phase}/macro/{arm}": score for arm, score in macro.items()})
 
 
+def compare_control(model, data, cfg, domains, out, seed, device, phase):
+    validation = phase == "dataset_validation"
+    control = control_name(cfg)
+    references = ["root", "own", POOLED] if validation else ["root", POOLED]
+    arms = [*references[:-1], control, POOLED]
+    params = dict(model.named_parameters())
+    rows, results = [], {}
+    source = out / f"{phase}_episodes.csv"
+    with source.open(newline="") as handle:
+        reader = csv.DictReader(handle)
+        for domain in domains:
+            rng = stream(seed, "paired evaluation", phase, domain)
+            scores = {arm: [] for arm in arms}
+            for index in range(cfg["evaluation_episodes"]):
+                row = next(reader, None)
+                location = f"{source.name} {domain} episode {index}"
+                if row is None or (row["role"], row["domain"], row["episode"]) != (phase, domain, str(index)):
+                    raise ValueError(f"Missing or unexpected episode at {location}")
+                support, query, meta = data.episode(domain, "diagnostic" if validation else "outer", rng, device)
+                for key in ("dataset", "classes", "support", "query"):
+                    saved = row[key] if key == "dataset" else json.loads(row[key])
+                    if meta[key] != saved:
+                        raise ValueError(f"Episode mismatch at {location}: {key}")
+                loss, accuracy = classify(model, params, support, query, cfg)
+                row[f"{control}_acc"], row[f"{control}_loss"] = accuracy, loss.item()
+                record = {k: row[k] for k in ("role", "domain", "episode", "dataset", "classes", "support", "query")}
+                for arm in arms:
+                    for metric in ("acc", "loss"):
+                        key = f"{arm}_{metric}"
+                        record[key] = float(row[key])
+                        if not np.isfinite(record[key]):
+                            raise ValueError(f"Non-finite {key} at {location}")
+                    scores[arm].append(record[f"{arm}_acc"])
+                rows.append(record)
+            results[domain] = {
+                "accuracy_pct": {arm: float(np.mean(values)) for arm, values in scores.items()},
+                "paired_difference_pp": {
+                    ref: paired_difference(scores[control], scores[ref], stream(seed, "bootstrap", domain, control, ref))
+                    for ref in references},
+            }
+        if next(reader, None) is not None:
+            raise ValueError(f"Unexpected extra episodes in {source}")
+    macro = {arm: float(np.mean([item["accuracy_pct"][arm] for item in results.values()])) for arm in arms}
+    return rows, {"domains": results, "macro_accuracy_pct": macro, "verified_episodes": len(rows)}
+
+
+def run_control(root, folder, cfg, roles, splits, out, seed, device, report):
+    control = control_name(cfg)
+    source_data = DatasetEpisodes(folder, cfg, splits, test=False)
+    root.load_state_dict(torch.load(out / "root.pt", map_location=device, weights_only=True)["model"])
+    train_pooled(root, source_data, cfg, roles["source"], splits, out, seed, device, report, prefix_only=True)
+    state = torch.load(out / f"{control}.pt", map_location="cpu", weights_only=True)
+    if state["extra_episodes"] != cfg["anchor_updates"] * cfg["episodes_per_update"]:
+        raise ValueError(f"Incorrect episode budget in {control}.pt")
+    root.load_state_dict(state["model"])
+    del state
+    root.eval()
+    comparisons = {}
+    comparisons["dataset_validation"] = compare_control(
+        root, source_data, cfg, roles["source"], out, seed, device, "dataset_validation")
+    del source_data
+    test_data = DatasetEpisodes(folder, cfg, splits, test=True)
+    comparisons["test"] = compare_control(root, test_data, cfg, roles["test"], out, seed, device, "test")
+
+    dest = out / control
+    dest.mkdir(exist_ok=True)
+    for phase, (rows, summary) in comparisons.items():
+        path = dest / f"{phase}_episodes.csv"
+        temp = path.with_suffix(".csv.tmp")
+        with temp.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(temp, path)
+        save_json(dest / f"{phase}_summary.json", summary)
+        for domain, item in summary["domains"].items():
+            metrics = {f"{phase}/{domain}/{arm}": score for arm, score in item["accuracy_pct"].items()}
+            for ref, diff in item["paired_difference_pp"].items():
+                metrics[f"{phase}/{domain}/{control}_minus_{ref}_pp"] = diff["mean_pp"]
+            report(metrics)
+        report({f"{phase}/macro/{arm}": score for arm, score in summary["macro_accuracy_pct"].items()})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("balanced.json"))
@@ -178,7 +278,7 @@ def main():
     parser.add_argument("--fold", type=int, choices=range(10), default=0)
     parser.add_argument("--shot", type=int, choices=[1, 5], default=5)
     parser.add_argument("--seed", type=int, default=93)
-    parser.add_argument("--stage", choices=["train", "test"], default="train")
+    parser.add_argument("--stage", choices=["train", "test", "pooled_control"], default="train")
     parser.add_argument("--wandb", action="store_true")
     args = parser.parse_args()
     cfg = json.loads(args.config.read_text())
@@ -197,14 +297,16 @@ def main():
     out = args.output / PROTOCOL / name
     if test and not (out / "dataset_validation_summary.json").exists():
         raise FileNotFoundError(f"Complete the training and validation stage first: {out}")
+    if args.stage == "pooled_control":
+        for filename in ("protocol.json", "root.pt", "dataset_validation_episodes.csv", "test_episodes.csv"):
+            if not (out / filename).is_file():
+                raise FileNotFoundError(out / filename)
     out.mkdir(parents=True, exist_ok=True)
     save_json(out / "protocol.json", {"protocol": PROTOCOL, "config": cfg, "roles": roles,
               "datasets_by_domain": splits, "fold": args.fold, "seed": args.seed}, match=True)
     print(json.dumps(splits, indent=2), flush=True)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    data = DatasetEpisodes(args.data, cfg, splits, test)
-    save_json(out / f"{args.stage}_classes.json", data.album.classes, match=True)
     root = new_encoder(device)
     run = None
     if args.wandb:
@@ -218,6 +320,11 @@ def main():
             run.log(metrics)
 
     try:
+        if args.stage == "pooled_control":
+            run_control(root, args.data, cfg, roles, splits, out, args.seed, device, report)
+            return
+        data = DatasetEpisodes(args.data, cfg, splits, test)
+        save_json(out / f"{args.stage}_classes.json", data.album.classes, match=True)
         if test:
             root.load_state_dict(torch.load(out / "root.pt", map_location=device, weights_only=True)["model"])
         else:
