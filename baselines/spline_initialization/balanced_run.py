@@ -1,7 +1,9 @@
 """Train on two datasets per source domain and validate on its third dataset."""
 import argparse
 import csv
+import hashlib
 import json
+import shutil
 import os
 from contextlib import ExitStack
 from pathlib import Path
@@ -9,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from checkpoint_selection import Selection
 from episodes import Album, stream
 from learner import classify, embedding, new_encoder
 from run import evaluate_domain, paired_difference, optimize_episodes, save_json, save_state, train_root
@@ -16,6 +19,18 @@ from run import evaluate_domain, paired_difference, optimize_episodes, save_json
 
 PROTOCOL = "balanced_dataset_holdout_v1"
 POOLED = "root_all_anchor_data"
+
+
+SELECTION_KEYS = ("anchor_validate_every", "pooled_validate_every", "selection_episodes_per_domain")
+
+
+def protocol_name(cfg):
+    if not any(k in cfg for k in SELECTION_KEYS):
+        return PROTOCOL
+    for k in SELECTION_KEYS:
+        if type(cfg.get(k)) is not int or cfg[k] <= 0:
+            raise ValueError(f"{k} must be a positive integer when checkpoint selection is enabled")
+    return "balanced_dataset_holdout_v2_selected"
 
 
 def make_split(cfg, fold):
@@ -81,6 +96,27 @@ def domain_center(encoder, data, cfg, splits, domain, seed, device):
     return torch.from_numpy(np.mean(vectors, axis=0))
 
 
+def validation_accuracy(model, data, cfg, splits, domains, seed, device, report, stream_name, count):
+    domain_scores = []
+    params = dict(model.named_parameters())
+    for domain in domains:
+        key = splits[domain]["validation"][0]
+        rng = stream(seed, stream_name, domain)
+        accuracies = []
+        for _ in range(count):
+            support, query, _ = data.sample(key, rng, device)
+            _, accuracy = classify(model, params, support, query, cfg)
+            accuracies.append(accuracy)
+        domain_scores.append(float(np.mean(accuracies)))
+    metric = stream_name.replace(" ", "_")
+    report({f"{metric}/{domain}": score for domain, score in zip(domains, domain_scores)})
+    return float(np.mean(domain_scores))
+
+
+def snapshot(model):
+    return {name: tensor.detach().to("cpu", copy=True) for name, tensor in model.state_dict().items()}
+
+
 def train_model_family(root, data, cfg, roles, splits, out, seed, device, report):
     domains = roles["source"]
     batch_size = cfg["episodes_per_update"]
@@ -94,19 +130,8 @@ def train_model_family(root, data, cfg, roles, splits, out, seed, device, report
         return optimize_episodes(model, optimizer, episodes, cfg)
 
     def validate(model):
-        domain_scores = []
-        params = dict(model.named_parameters())
-        for domain in domains:
-            key = splits[domain]["validation"][0]
-            rng = stream(seed, "checkpoint validation", domain)
-            accuracies = []
-            for _ in range(cfg["validation_episodes_per_domain"]):
-                support, query, _ = data.sample(key, rng, device)
-                _, accuracy = classify(model, params, support, query, cfg)
-                accuracies.append(accuracy)
-            domain_scores.append(float(np.mean(accuracies)))
-        report({f"checkpoint_validation/{domain}": score for domain, score in zip(domains, domain_scores)})
-        return float(np.mean(domain_scores))
+        return validation_accuracy(model, data, cfg, splits, domains, seed, device, report,
+                                   "checkpoint validation", cfg["validation_episodes_per_domain"])
 
     train_root(root, cfg, roles, data, out, seed, device, report, update_step=root_step, validate=validate)
     root.eval()
@@ -118,12 +143,23 @@ def train_model_family(root, data, cfg, roles, splits, out, seed, device, report
         model = new_encoder(device)
         model.load_state_dict(root.state_dict())
         optimizer = torch.optim.Adam(model.parameters(), lr=cfg["outer_lr"])
+        selection = None
+        if "anchor_validate_every" in cfg:
+            selection = Selection(cfg["anchor_validate_every"], cfg["anchor_updates"])
         for step in range(cfg["anchor_updates"]):
             loss = optimize_episodes(model, optimizer, warm_batch(data, cfg, splits, domain, step, seed, device), cfg)
             if step == 0 or (step + 1) % 10 == 0:
                 report({"anchor/domain": domain, "anchor/update": step + 1, "anchor/query_loss": loss})
+            if selection and selection.due(step + 1):
+                score = validation_accuracy(model, data, cfg, splits, [domain], seed, device, report,
+                                            "anchor selection", cfg["selection_episodes_per_domain"])
+                selection.record(step + 1, score, lambda: snapshot(model))
         knot = domain_center(root, data, cfg, splits, domain, seed, device)
-        save_state(path, {"model": model.state_dict(), "knot": knot})
+        if selection:
+            save_json(out / f"anchor_curve_{domain}.json", selection.curve())
+            save_state(path, {**selection.checkpoint(), "knot": knot})
+        else:
+            save_state(path, {"model": model.state_dict(), "knot": knot})
 
     train_pooled(root, data, cfg, domains, splits, out, seed, device, report)
 
@@ -151,6 +187,11 @@ def train_pooled(root, data, cfg, domains, splits, out, seed, device, report, *,
     model = new_encoder(device)
     model.load_state_dict(root.state_dict())
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg["outer_lr"])
+    selections = {}
+    if "anchor_validate_every" in cfg:
+        selections[control] = Selection(cfg["anchor_validate_every"], cfg["anchor_updates"])
+        if not prefix_only:
+            selections[path] = Selection(cfg["pooled_validate_every"], cfg["anchor_updates"] * len(domains))
     completed = 0
     for step in range(cfg["anchor_updates"]):
         for domain in stream(seed, "pooled order", step).permutation(domains).tolist():
@@ -158,11 +199,31 @@ def train_pooled(root, data, cfg, domains, splits, out, seed, device, report, *,
             completed += 1
             if completed == 1 or completed % 10 == 0:
                 report({"pooled/update": completed, "pooled/query_loss": loss})
-            if completed == cfg["anchor_updates"]:
+            if selections:
+                due = [selection for selection in selections.values() if selection.due(completed)]
+                if due:
+                    score = validation_accuracy(model, data, cfg, splits, domains, seed, device, report,
+                                                "pooled selection", cfg["selection_episodes_per_domain"])
+                    for selection in due:
+                        selection.record(completed, score, lambda: snapshot(model))
+                if prefix_only and completed == cfg["anchor_updates"]:
+                    break
+            elif completed == cfg["anchor_updates"]:
                 save_state(control, {"model": model.state_dict(), "extra_episodes": completed * batch_size})
                 if prefix_only:
                     return
-    save_state(path, {"model": model.state_dict(), "extra_episodes": completed * batch_size})
+        if prefix_only and completed == cfg["anchor_updates"]:
+            break
+    if selections:
+        curve_path = out / "pooled_curve.json"
+        curves = json.loads(curve_path.read_text()) if curve_path.exists() else {}
+        curves.update({dest.stem: selection.curve() for dest, selection in selections.items()})
+        save_json(curve_path, curves)
+        for dest, selection in selections.items():
+            save_state(dest, {**selection.checkpoint(), "extra_episodes": selection.best_update * batch_size,
+                              "max_extra_episodes": selection.limit * batch_size})
+    else:
+        save_state(path, {"model": model.state_dict(), "extra_episodes": completed * batch_size})
 
 
 def evaluate(root, data, cfg, roles, out, seed, device, test, report):
@@ -283,7 +344,15 @@ def run_control(root, folder, cfg, roles, splits, out, seed, device, report):
     root.load_state_dict(torch.load(out / "root.pt", map_location=device, weights_only=True)["model"])
     train_pooled(root, source_data, cfg, roles["source"], splits, out, seed, device, report, prefix_only=True)
     state = torch.load(out / f"{control}.pt", map_location="cpu", weights_only=True)
-    if state["extra_episodes"] != cfg["anchor_updates"] * cfg["episodes_per_update"]:
+    expected = cfg["anchor_updates"] * cfg["episodes_per_update"]
+    if "anchor_validate_every" in cfg:
+        update = state["selected_update"]
+        valid = (state["max_extra_episodes"] == expected and type(update) is int
+                 and 1 <= update <= cfg["anchor_updates"]
+                 and state["extra_episodes"] == update * cfg["episodes_per_update"])
+    else:
+        valid = state["extra_episodes"] == expected
+    if not valid:
         raise ValueError(f"Incorrect episode budget in {control}.pt")
     root.load_state_dict(state["model"])
     del state
@@ -318,6 +387,56 @@ def save_comparisons(dest, comparisons, control, report):
         report({f"{phase}/macro/{arm}": score for arm, score in summary["macro_accuracy_pct"].items()})
 
 
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def prepare_protocol(out, manifest, source):
+    path = out / "protocol.json"
+    previous = json.loads(path.read_text()) if path.exists() else {}
+    provenance = previous.get("reused_root")
+    if source is None and provenance:
+        manifest["reused_root"] = provenance
+        if not all((out / name).is_file() for name in ("root.pt", "root_curve.json")):
+            source = Path(provenance["source"])
+    if source is None:
+        save_json(path, manifest, match=True)
+        return
+
+    source = source.resolve()
+    original = json.loads((source / "protocol.json").read_text())
+    if original["protocol"] != PROTOCOL or any(original[k] != manifest[k]
+            for k in ("fold", "seed", "roles", "datasets_by_domain")):
+        raise ValueError(f"Incompatible v1 root protocol in {source}")
+    ignored = {"evaluation_episodes", "spline_dimensions", *SELECTION_KEYS}
+    def training_config(config):
+        return {k: v for k, v in config.items() if k not in ignored}
+    if training_config(original["config"]) != training_config(manifest["config"]):
+        raise ValueError(f"Training configuration differs from {source}")
+
+    root_path = source / "root.pt"
+    curve = json.loads((source / "root_curve.json").read_text())
+    if torch.load(root_path, map_location="cpu", weights_only=True)["step"] != curve["best_step"]:
+        raise ValueError(f"root.pt step differs from root_curve.json best_step in {source}")
+    fingerprint = sha256(root_path)
+    manifest["reused_root"] = {"source": str(source), "sha256": fingerprint}
+    for name in ("root.pt", "root_curve.json"):
+        dest = out / name
+        if dest.exists() and sha256(dest) != sha256(source / name):
+            raise ValueError(f"Existing destination differs from reused root: {dest}")
+    save_json(path, manifest, match=True)
+    for name in ("root.pt", "root_curve.json"):
+        dest = out / name
+        if not dest.exists():
+            temp = dest.with_suffix(".copy.tmp")
+            shutil.copyfile(source / name, temp)
+            os.replace(temp, dest)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("balanced.json"))
@@ -328,6 +447,7 @@ def main():
     parser.add_argument("--seed", type=int, default=93)
     parser.add_argument("--stage", choices=["train", "test", "pooled_control"], default="train")
     parser.add_argument("--spline-encoder", choices=["root", "protonet"], default="root")
+    parser.add_argument("--reuse-root", type=Path, help="Reuse a matching v1 run for v2 baseline training")
     parser.add_argument("--wandb", action="store_true")
     args = parser.parse_args()
     cfg = json.loads(args.config.read_text())
@@ -343,7 +463,10 @@ def main():
     roles, splits = make_split(cfg, args.fold)
     test = args.stage == "test"
     name = f"fold{args.fold}_{args.shot}shot_seed{args.seed}"
-    out = args.output / PROTOCOL / name
+    protocol = protocol_name(cfg)
+    out = args.output / protocol / name
+    if args.reuse_root and (protocol == PROTOCOL or args.stage != "train" or args.spline_encoder != "root"):
+        parser.error("--reuse-root requires v2 train with the root spline encoder")
     proto = args.spline_encoder == "protonet" and args.stage != "pooled_control"
     if proto:
         from protonet_map import PREFIX, check_inputs, prepare_map, domain_scorer, map_methods
@@ -355,8 +478,9 @@ def main():
             if not (out / filename).is_file():
                 raise FileNotFoundError(out / filename)
     out.mkdir(parents=True, exist_ok=True)
-    save_json(out / "protocol.json", {"protocol": PROTOCOL, "config": cfg, "roles": roles,
-              "datasets_by_domain": splits, "fold": args.fold, "seed": args.seed}, match=True)
+    manifest = {"protocol": protocol, "config": cfg, "roles": roles, "datasets_by_domain": splits,
+                "fold": args.fold, "seed": args.seed}
+    prepare_protocol(out, manifest, args.reuse_root)
     print(json.dumps(splits, indent=2), flush=True)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -366,8 +490,8 @@ def main():
         import wandb
         variant = "_protonet_map" if proto else ""
         extra_config = {"spline_encoder": "protonet", "phase": args.stage} if proto else {}
-        run = wandb.init(project="ag-meta-6-spline-initialization", name=f"{PROTOCOL}_{name}{variant}_{args.stage}",
-                         config={"protocol": PROTOCOL, "seed": args.seed, "fold": args.fold, "split": splits, **cfg, **extra_config})
+        run = wandb.init(project="ag-meta-6-spline-initialization", name=f"{protocol}_{name}{variant}_{args.stage}",
+                         config={"protocol": protocol, "seed": args.seed, "fold": args.fold, "split": splits, **cfg, **extra_config})
 
     def report(metrics):
         print(metrics, flush=True)
@@ -415,6 +539,16 @@ def main():
                        "pooled_root_episodes": total + 7 * extra, "warmup_per_domain": extra,
                        "validation_per_domain_at_checkpoint": cfg["validation_episodes_per_domain"],
                        "paired_evaluation_per_domain": cfg["evaluation_episodes"]}
+            if protocol != PROTOCOL:
+                anchors = {d: json.loads((out / f"anchor_curve_{d}.json").read_text())["best_update"]
+                           for d in roles["source"]}
+                pooled = {name: curve["best_update"] for name, curve in
+                          json.loads((out / "pooled_curve.json").read_text()).items()}
+                batch = cfg["episodes_per_update"]
+                budgets.update(anchor_selected_updates=anchors, pooled_selected_updates=pooled,
+                               own_episodes_each={d: total + u * batch for d, u in anchors.items()},
+                               pooled_root_episodes=total + pooled[POOLED] * batch,
+                               control_root_episodes=total + pooled[control_name(cfg)] * batch)
             save_json(out / "episode_budget.json", budgets)
             report(budgets)
         evaluate(root.eval(), data, cfg, roles, out, args.seed, device, test, report)
