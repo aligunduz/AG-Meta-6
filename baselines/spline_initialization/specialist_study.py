@@ -1,10 +1,11 @@
-"""Root vs. specialist study on all 30 Meta-Album datasets in one run.
+"""Generalist vs. specialist study on all 30 Meta-Album datasets in one run.
 
 Every dataset is split by classes (seeded): train / val / test (default 60% / 10% / 30%,
-at least 5 classes each). All 31 models start from ONE shared initialization:
+at least 5 classes each). All 31 models start from ONE shared initialization and use the
+same learner (--learner: ProtoNet by default, or first-order Proto-MAML):
 
-  root          first-order Proto-MAML on the train classes of all 30 datasets
-  30 specialists the same learner on the train classes of one dataset each
+  root          the generalist, trained on the train classes of all 30 datasets
+  30 specialists trained on the train classes of one dataset each
 
 Checkpoints are selected on the val classes (early stopping with patience). Then, on the
 test classes, with paired episodes:
@@ -16,7 +17,7 @@ test classes, with paired episodes:
   embeddings    root-feature support embeddings per dataset (train and test classes)
 
 The run is resumable: finished models and finished phases are reused when it restarts.
-Results go to <output>/specialist_study/seed<seed>_<shot>shot/.
+Results go to <output>/specialist_study/<learner>_seed<seed>_<shot>shot/.
 """
 import argparse
 import json
@@ -26,12 +27,48 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from torch.func import functional_call
+from torch.nn import functional as F
 
 from episodes import Album, stream
 from learner import classify, embedding, mix, new_encoder
 from run import optimize_episodes, paired_difference, save_json, save_state
 
 BLOCKS = ("conv1", "bn1", "layer1", "layer2", "layer3", "layer4")
+
+
+def protonet_logits(features, cfg):
+    support, query = features[:5 * cfg["shot"]], features[5 * cfg["shot"]:]
+    prototypes = support.reshape(5, cfg["shot"], -1).mean(1)
+    return -(query[:, None, :] - prototypes[None, :, :]).square().sum(-1)
+
+
+def protonet_step(model, optimizer, batches, cfg):
+    """One ProtoNet update over a batch of episodes."""
+    optimizer.zero_grad(set_to_none=True)
+    total = 0.0
+    for support, query, _ in batches:
+        logits = protonet_logits(model(torch.cat([support, query])), cfg)
+        targets = torch.arange(5, device=logits.device).repeat_interleave(cfg["query"])
+        loss = F.cross_entropy(logits, targets)
+        (loss / cfg["episodes_per_update"]).backward()
+        total += loss.item()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 10, error_if_nonfinite=True)
+    optimizer.step()
+    return total / cfg["episodes_per_update"]
+
+
+@torch.no_grad()
+def protonet_score(net, params, support, query, cfg):
+    """Nearest-prototype classification with the given weights; returns (loss, accuracy %)."""
+    logits = protonet_logits(functional_call(net, params, (torch.cat([support, query]),)), cfg)
+    targets = torch.arange(5, device=logits.device).repeat_interleave(cfg["query"])
+    loss = F.cross_entropy(logits, targets)
+    return loss, (logits.argmax(1) == targets).float().mean().item() * 100
+
+
+# Set in main() from --learner: how a model is scored on an episode and how it is updated.
+SCORE, STEP = protonet_score, protonet_step
 
 
 def log(*parts):
@@ -58,7 +95,7 @@ def accuracy_on(net, params, album, cfg, key, partition, rng_name, seed, episode
     scores = []
     for _ in range(episodes):
         support, query, _ = album.episode(key, partition, rng, device)
-        scores.append(classify(net, params, support, query, cfg)[1])
+        scores.append(SCORE(net, params, support, query, cfg)[1])
     return float(np.mean(scores))
 
 
@@ -84,7 +121,7 @@ def train_model(name, net, init, album, cfg, keys, args, device, path, sampler, 
     updates, every, patience = args.updates[name == "root"], args.every[name == "root"], args.patience[name == "root"]
     losses = []
     for step in range(start + 1, updates + 1):
-        losses.append(optimize_episodes(net, optimizer, sampler(step), cfg))
+        losses.append(STEP(net, optimizer, sampler(step), cfg))
         if step % every and step != updates:
             continue
         score = validate(net)
@@ -123,6 +160,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--shot", type=int, choices=[1, 5], default=5)
     parser.add_argument("--seed", type=int, default=93, help="Shared init, class split and episodes")
+    parser.add_argument("--learner", choices=["protonet", "protomaml"], default="protonet")
     parser.add_argument("--test-fraction", type=float, default=0.3)
     parser.add_argument("--val-fraction", type=float, default=0.1)
     parser.add_argument("--root-updates", type=int, default=15000)
@@ -137,6 +175,9 @@ def main():
     parser.add_argument("--interp-episodes", type=int, default=20, help="Per dataset per alpha; 0 skips")
     parser.add_argument("--embed-episodes", type=int, default=50, help="Support sets per dataset and partition")
     args = parser.parse_args()
+    global SCORE, STEP
+    SCORE, STEP = ((protonet_score, protonet_step) if args.learner == "protonet"
+                   else (classify, optimize_episodes))
     # Index 1 = root, index 0 = specialist.
     args.updates = (args.specialist_updates, args.root_updates)
     args.every = (args.specialist_validate_every, args.root_validate_every)
@@ -146,7 +187,7 @@ def main():
     cfg["shot"] = args.shot
     domain_of = {key: domain for domain, keys in cfg["domains"].items() for key in keys}
     keys = sorted(domain_of)
-    out = args.output / "specialist_study" / f"seed{args.seed}_{args.shot}shot"
+    out = args.output / "specialist_study" / f"{args.learner}_seed{args.seed}_{args.shot}shot"
     (out / "specialists").mkdir(parents=True, exist_ok=True)
     settings = {k: v for k, v in vars(args).items() if k not in ("config", "data", "output", "updates", "every", "patience")}
     settings.update({k: cfg[k] for k in ("query", "inner_steps", "inner_lr", "outer_lr", "episodes_per_update")})
@@ -221,7 +262,7 @@ def main():
                 support, query, meta = album.episode(key, "test", rng, device)
                 row = {"dataset": key, "domain": domain_of[key], "episode": e, "classes": json.dumps(meta["classes"])}
                 for arm, params in fixed.items():
-                    loss, acc = classify(net, params, support, query, cfg)
+                    loss, acc = SCORE(net, params, support, query, cfg)
                     row[f"{arm}_acc"], row[f"{arm}_loss"] = acc, loss.item()
                 rows.append(row)
             log(f"Main comparison: {key} done")
@@ -239,7 +280,7 @@ def main():
             for _ in range(args.cross_episodes):
                 support, query, _ = album.episode(key, "test", rng, device)
                 for c in cols:
-                    scores[c].append(classify(net, root_params if c == "root" else bank[c], support, query, cfg)[1])
+                    scores[c].append(SCORE(net, root_params if c == "root" else bank[c], support, query, cfg)[1])
             matrix.loc[key] = {c: np.mean(v) for c, v in scores.items()}
             log(f"Cross matrix: {key} done")
         matrix.round(3).to_csv(cross_csv)
@@ -257,7 +298,7 @@ def main():
             for a in alphas:
                 params = {k: (1 - a) * root_params[k] + a * bank[key][k] if root_params[k].is_floating_point()
                           else root_params[k] for k in root_params}
-                table[key][f"alpha_{a}"] = float(np.mean([classify(net, params, s, q, cfg)[1] for s, q in episodes]))
+                table[key][f"alpha_{a}"] = float(np.mean([SCORE(net, params, s, q, cfg)[1] for s, q in episodes]))
             log(f"Interpolation: {key} done")
         pd.DataFrame(table).T.round(3).to_csv(interp_csv)
 
