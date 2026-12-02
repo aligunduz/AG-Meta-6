@@ -1,14 +1,16 @@
 """Generalist vs. specialist study on all 30 Meta-Album datasets in one run.
 
 Every dataset is split by classes (seeded): train / val / test (default 60% / 10% / 30%,
-at least 5 classes each). All 31 models start from ONE shared initialization and use the
-same learner (--learner: ProtoNet by default, or first-order Proto-MAML):
+at least 5 classes each). All models share ONE initialization and use the same learner
+(--learner: ProtoNet by default, or first-order Proto-MAML):
 
-  root          the generalist, trained on the train classes of all 30 datasets
-  30 specialists trained on the train classes of one dataset each
+  root          the generalist, trained from the shared init on the train classes of all 30 datasets
+  30 specialists trained on the train classes of one dataset each, starting either from the
+                shared init or from the trained root (--specialist-start, default: root)
 
-Checkpoints are selected on the val classes (early stopping with patience). Then, on the
-test classes, with paired episodes:
+Checkpoints are selected on the val classes (early stopping with patience). Step 0, the
+starting weights, is always a candidate, so a kept model is never worse than its starting
+point on val. Then, on the test classes, with paired episodes:
 
   main          init / root / own specialist / uniform average of the 30 specialists
   cross         every specialist and the root on every dataset (30 x 31 matrix)
@@ -17,7 +19,9 @@ test classes, with paired episodes:
   embeddings    root-feature support embeddings per dataset (train and test classes)
 
 The run is resumable: finished models and finished phases are reused when it restarts.
-Results go to <output>/specialist_study/<learner>_seed<seed>_<shot>shot/.
+Shared files (class split, init, root, root embeddings) go to
+<output>/specialist_study/<learner>_seed<seed>_<shot>shot/, and everything that depends on the
+specialists to its subfolder specialists_from_<start>/, so both starts can sit side by side.
 """
 import argparse
 import json
@@ -99,18 +103,24 @@ def accuracy_on(net, params, album, cfg, key, partition, rng_name, seed, episode
     return float(np.mean(scores))
 
 
-def train_model(name, net, init, album, cfg, keys, args, device, path, sampler, validate):
-    """Adam training from the shared init with validation, patience and resumable progress."""
+def train_model(name, net, start_state, lr, cfg, args, device, path, sampler, validate):
+    """Adam training from start_state with validation (step 0 included), patience and resumable progress."""
     if path.is_file():
         saved = torch.load(path, map_location=device, weights_only=True)
         log(f"{name}: loaded (best step {saved['step']}, val {saved['val_pct']:.2f}%)")
         return saved
     progress = path.with_name(path.stem + "_progress.pt")
-    net.load_state_dict(init)
+    net.load_state_dict(start_state)
     net.train()
-    optimizer = torch.optim.Adam(net.parameters(), lr=cfg["outer_lr"])
+    optimizer = torch.optim.Adam(net.parameters(), lr=lr)
     start, best, best_step, waited, history, best_state = 0, -1.0, 0, 0, [], None
-    if progress.is_file():
+    if not progress.is_file():
+        # The starting weights are the first candidate.
+        best = validate(net)
+        best_state = {k: v.detach().clone() for k, v in net.state_dict().items()}
+        history.append({"step": 0, "val_pct": best, "train_loss": float("nan")})
+        log(f"{name}: step 0 val {best:.2f}%")
+    else:
         saved = torch.load(progress, map_location=device, weights_only=True)
         net.load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
@@ -169,7 +179,11 @@ def main():
     parser.add_argument("--specialist-updates", type=int, default=3000)
     parser.add_argument("--specialist-validate-every", type=int, default=200)
     parser.add_argument("--specialist-patience", type=int, default=5)
-    parser.add_argument("--val-episodes", type=int, default=20, help="Per dataset per check")
+    parser.add_argument("--specialist-start", choices=["root", "init"], default="root",
+                        help="Start specialists from the trained root or from the shared init")
+    parser.add_argument("--specialist-lr", type=float, default=1e-4, help="Adam learning rate for specialists")
+    parser.add_argument("--specialist-val-episodes", type=int, default=100, help="Val episodes per specialist check")
+    parser.add_argument("--val-episodes", type=int, default=20, help="Per dataset per root check")
     parser.add_argument("--test-episodes", type=int, default=200, help="Per dataset, main comparison")
     parser.add_argument("--cross-episodes", type=int, default=40, help="Per dataset for the 30 x 31 matrix; 0 skips")
     parser.add_argument("--interp-episodes", type=int, default=20, help="Per dataset per alpha; 0 skips")
@@ -188,10 +202,22 @@ def main():
     domain_of = {key: domain for domain, keys in cfg["domains"].items() for key in keys}
     keys = sorted(domain_of)
     out = args.output / "specialist_study" / f"{args.learner}_seed{args.seed}_{args.shot}shot"
-    (out / "specialists").mkdir(parents=True, exist_ok=True)
+    sub = out / f"specialists_from_{args.specialist_start}"
+    (sub / "specialists").mkdir(parents=True, exist_ok=True)
     settings = {k: v for k, v in vars(args).items() if k not in ("config", "data", "output", "updates", "every", "patience")}
     settings.update({k: cfg[k] for k in ("query", "inner_steps", "inner_lr", "outer_lr", "episodes_per_update")})
-    save_json(out / "settings.json", settings, match=True)
+    # The shared folder may come from an earlier run: only the settings that shape the split, init and root must match.
+    shared_keys = ("shot", "seed", "learner", "test_fraction", "val_fraction", "root_updates", "root_validate_every",
+                   "root_patience", "val_episodes", "query", "outer_lr", "episodes_per_update")
+    shared = {k: settings[k] for k in shared_keys}
+    if (out / "settings.json").is_file():
+        before = json.loads((out / "settings.json").read_text())
+        changed = {k: (before.get(k), v) for k, v in shared.items() if before.get(k) != v}
+        if changed:
+            raise ValueError(f"{out} was made with different root settings (old, new): {changed}")
+    else:
+        save_json(out / "settings.json", shared)
+    save_json(sub / "settings.json", settings, match=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     album = Album(args.data, {**cfg, "domains": {k: [k] for k in keys}}, {"source": [], "validation": keys, "test": []})
@@ -223,7 +249,9 @@ def main():
         model.train()
         return score
 
-    root = train_model("root", net, init, album, cfg, keys, args, device, out / "root.pt", root_sampler, root_validate)
+    root = train_model("root", net, init, cfg["outer_lr"], cfg, args, device, out / "root.pt", root_sampler,
+                       root_validate)
+    specialist_start = root["model"] if args.specialist_start == "root" else init
     bank, info = {}, {}
     for i, key in enumerate(keys):
         def sampler(step, key=key):
@@ -234,13 +262,13 @@ def main():
         def validate(model, key=key):
             model.eval()
             score = accuracy_on(model, dict(model.named_parameters()), album, cfg, key, "val", "val",
-                                args.seed, args.val_episodes, device)
+                                args.seed, args.specialist_val_episodes, device)
             model.train()
             return score
 
-        log(f"Specialist {i + 1}/{len(keys)}: {key}")
-        saved = train_model(key, net, init, album, cfg, keys, args, device, out / "specialists" / f"{key}.pt",
-                            sampler, validate)
+        log(f"Specialist {i + 1}/{len(keys)}: {key} (from {args.specialist_start})")
+        saved = train_model(key, net, specialist_start, args.specialist_lr, cfg, args, device,
+                            sub / "specialists" / f"{key}.pt", sampler, validate)
         bank[key] = saved["model"]
         info[key] = {"best_step": saved["step"], "val_pct": saved["val_pct"]}
     net.eval()
@@ -248,7 +276,7 @@ def main():
     uniform = mix(bank, keys, np.full(len(keys), 1 / len(keys)))
 
     # ---------------- main comparison ----------------
-    main_csv = out / "main_episodes.csv"
+    main_csv = sub / "main_episodes.csv"
     arms = ["init", "root", "own", "uniform_specialists"]
     if main_csv.is_file():
         main = pd.read_csv(main_csv)
@@ -270,7 +298,7 @@ def main():
         main.to_csv(main_csv, index=False)
 
     # ---------------- cross matrix ----------------
-    cross_csv = out / "cross_matrix_accuracy.csv"
+    cross_csv = sub / "cross_matrix_accuracy.csv"
     if args.cross_episodes and not cross_csv.is_file():
         cols = ["root", *keys]
         matrix = pd.DataFrame(index=keys, columns=cols, dtype=float)
@@ -284,10 +312,10 @@ def main():
             matrix.loc[key] = {c: np.mean(v) for c, v in scores.items()}
             log(f"Cross matrix: {key} done")
         matrix.round(3).to_csv(cross_csv)
-        matrix[keys].sub(matrix["root"], axis=0).round(3).to_csv(out / "cross_matrix_gain_over_root.csv")
+        matrix[keys].sub(matrix["root"], axis=0).round(3).to_csv(sub / "cross_matrix_gain_over_root.csv")
 
     # ---------------- interpolation root -> own specialist ----------------
-    interp_csv = out / "interpolation_root_to_specialist.csv"
+    interp_csv = sub / "interpolation_root_to_specialist.csv"
     alphas = [0.0, 0.25, 0.5, 0.75, 1.0]
     if args.interp_episodes and not interp_csv.is_file():
         table = {}
@@ -347,18 +375,18 @@ def main():
     distance = np.sqrt(np.clip(sq[:, None] + sq[None, :] - 2 * gram, 0, None))
     cos_init, norm_init = cosines(centered(0))
     cos_root, norm_root = cosines(centered(1))
-    pd.DataFrame(distance, index=names, columns=names).round(3).to_csv(out / "weights_distance.csv")
+    pd.DataFrame(distance, index=names, columns=names).round(3).to_csv(sub / "weights_distance.csv")
     pd.DataFrame(cos_init[1:, 1:], index=names[1:], columns=names[1:]).round(4).to_csv(
-        out / "weights_cosine_from_init.csv")
-    pd.DataFrame(cos_root[2:, 2:], index=keys, columns=keys).round(4).to_csv(out / "weights_cosine_from_root.csv")
+        sub / "weights_cosine_from_init.csv")
+    pd.DataFrame(cos_root[2:, 2:], index=keys, columns=keys).round(4).to_csv(sub / "weights_cosine_from_root.csv")
     blocks = {}
     for n in names[1:]:
         blocks[n] = {b: float((flat(states[n], b) - flat(init, b)).norm()) for b in BLOCKS}
-    pd.DataFrame(blocks).T.round(3).to_csv(out / "weights_block_norm_from_init.csv")
+    pd.DataFrame(blocks).T.round(3).to_csv(sub / "weights_block_norm_from_init.csv")
     index = {n: i for i, n in enumerate(names)}
 
     # ---------------- per-dataset report ----------------
-    cross_gain = pd.read_csv(out / "cross_matrix_gain_over_root.csv", index_col=0) if args.cross_episodes else None
+    cross_gain = pd.read_csv(sub / "cross_matrix_gain_over_root.csv", index_col=0) if args.cross_episodes else None
     interp = pd.read_csv(interp_csv, index_col=0) if args.interp_episodes else None
     knot_dist = np.linalg.norm(knots[:, None] - knots[None], axis=-1)
     report = []
@@ -382,15 +410,17 @@ def main():
             row.update({c: interp.loc[key, c] for c in interp.columns})
         report.append(row)
     report = pd.DataFrame(report)
-    report.round(3).to_csv(out / "report_per_dataset.csv", index=False)
+    report.round(3).to_csv(sub / "report_per_dataset.csv", index=False)
     summary = {
+        "specialist_start": args.specialist_start,
         "root_best_step": root["step"], "root_val_pct": root["val_pct"],
+        "specialists_kept_at_step_0": int((report.specialist_best_step == 0).sum()),
         "mean_pct": {arm: float(report[f"{arm}_pct"].mean()) for arm in arms},
         "specialist_better_significant": int((report.ci_low > 0).sum()),
         "specialist_worse_significant": int((report.ci_high < 0).sum()),
         "datasets": len(keys),
     }
-    save_json(out / "summary.json", summary)
+    save_json(sub / "summary.json", summary)
     show = ["dataset", "domain", "train_classes", "specialist_best_step", "init_pct", "root_pct", "own_pct",
             "uniform_specialists_pct", "own_minus_root_pp", "ci_low", "ci_high", "norm_specialist_from_root"]
     if cross_gain is not None:
@@ -399,7 +429,7 @@ def main():
         print("\nPer dataset (test classes):")
         print(report[show].sort_values("own_minus_root_pp", ascending=False).round(2).to_string(index=False))
     print("\nSummary:", json.dumps(summary, indent=2))
-    log("Saved to", out)
+    log("Saved to", sub)
 
 
 if __name__ == "__main__":
