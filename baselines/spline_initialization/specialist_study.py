@@ -188,6 +188,7 @@ def main():
     parser.add_argument("--cross-episodes", type=int, default=40, help="Per dataset for the 30 x 31 matrix; 0 skips")
     parser.add_argument("--interp-episodes", type=int, default=20, help="Per dataset per alpha; 0 skips")
     parser.add_argument("--embed-episodes", type=int, default=50, help="Support sets per dataset and partition")
+    parser.add_argument("--tag", default="", help="Suffix for the specialists folder, to keep runs with other settings apart")
     args = parser.parse_args()
     global SCORE, STEP
     SCORE, STEP = ((protonet_score, protonet_step) if args.learner == "protonet"
@@ -202,9 +203,9 @@ def main():
     domain_of = {key: domain for domain, keys in cfg["domains"].items() for key in keys}
     keys = sorted(domain_of)
     out = args.output / "specialist_study" / f"{args.learner}_seed{args.seed}_{args.shot}shot"
-    sub = out / f"specialists_from_{args.specialist_start}"
+    sub = out / (f"specialists_from_{args.specialist_start}" + (f"_{args.tag}" if args.tag else ""))
     (sub / "specialists").mkdir(parents=True, exist_ok=True)
-    settings = {k: v for k, v in vars(args).items() if k not in ("config", "data", "output", "updates", "every", "patience")}
+    settings = {k: v for k, v in vars(args).items() if k not in ("config", "data", "output", "updates", "every", "patience", "tag")}
     settings.update({k: cfg[k] for k in ("query", "inner_steps", "inner_lr", "outer_lr", "episodes_per_update")})
     # The shared folder may come from an earlier run: only the settings that shape the split, init and root must match.
     shared_keys = ("shot", "seed", "learner", "test_fraction", "val_fraction", "root_updates", "root_validate_every",
