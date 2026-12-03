@@ -1,0 +1,317 @@
+"""Learned initialization for unseen datasets: support-set embedding -> low-rank weight change.
+
+Uses the root, split and specialists of an unseen_study.py run (--study). The root stays frozen.
+Every conv layer l of the root gets a low-rank change whose size per direction is predicted from
+the embedding e of the dataset's support sets:
+
+  delta_W_l(e) = A_l diag(c_l(e)) B_l,      c(e) = 1 + f(e)      (A_l: out x r, B_l: r x in*k*k)
+  theta_new    = theta_root + delta(e)
+
+f is a small MLP (embedding -> L*r numbers). f, A and B are trained end-to-end on episodes of the
+16 training datasets: e is the mean root embedding of a few support sets from the dataset's TRAIN
+classes, and the loss is the ProtoNet loss on an episode from its TEST classes, which the root never
+saw. That matches the situation of a new dataset. Optionally (--guide), a second loss pulls delta(e)
+toward the dataset's specialist direction when that specialist gained on its own val classes.
+
+--conditioning none gives the control: the same model with a constant input, i.e. one learned
+change for every dataset. If the embedding version is not better, the embedding adds nothing.
+
+Early stopping on the 6 val datasets (e from their support episodes, accuracy on their test classes).
+Test on the 8 test datasets with the same support episodes (N = 5, 10, 50) and the same 200 test
+episodes as unseen_study.py: root, learned start, and both + fine-tuning with the root's settings
+chosen in unseen_study (selected_start_ft.json, if present).
+Results go to <study>/learned_init_<conditioning>_r<rank>/.
+"""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+from torch import nn
+from torch.func import functional_call
+from torch.nn import functional as F
+
+from episodes import Album, stream
+from learner import embedding, new_encoder
+from run import paired_difference, save_json, save_state
+from specialist_study import log, protonet_logits, protonet_step
+
+
+class LowRankInit(nn.Module):
+    def __init__(self, root, conv_names, rank, emb_dim, hidden, conditioning):
+        super().__init__()
+        self.names, self.rank, self.conditioning = conv_names, rank, conditioning
+        self.shapes = [root[n].shape for n in conv_names]
+        self.A = nn.ParameterList([nn.Parameter(torch.randn(root[n].shape[0], rank, device=root[n].device) / rank ** 0.5)
+                                   for n in conv_names])
+        self.B = nn.ParameterList([nn.Parameter(torch.zeros(rank, root[n][0].numel(), device=root[n].device))
+                                   for n in conv_names])
+        self.f = nn.Sequential(nn.LayerNorm(emb_dim), nn.Linear(emb_dim, hidden), nn.ReLU(),
+                               nn.Linear(hidden, len(conv_names) * rank)).to(root[conv_names[0]].device)
+        nn.init.zeros_(self.f[-1].weight)
+        nn.init.zeros_(self.f[-1].bias)
+
+    def codes(self, e):
+        if self.conditioning == "none":
+            e = torch.zeros_like(e)
+        return 1 + self.f(e).view(len(self.names), self.rank)
+
+    def deltas(self, e):
+        c = self.codes(e)
+        return {n: ((self.A[i] * c[i]) @ self.B[i]).view(self.shapes[i]) for i, n in enumerate(self.names)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--data", required=True, type=Path)
+    parser.add_argument("--study", required=True, type=Path, help="Output folder of unseen_study.py")
+    parser.add_argument("--conditioning", choices=["embedding", "none"], default="embedding")
+    parser.add_argument("--rank", type=int, default=8)
+    parser.add_argument("--hidden", type=int, default=256)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--updates", type=int, default=20000)
+    parser.add_argument("--episodes-per-update", type=int, default=4)
+    parser.add_argument("--validate-every", type=int, default=500)
+    parser.add_argument("--patience", type=int, default=6)
+    parser.add_argument("--context", default="5,10,50", help="Support sets per embedding during training (drawn)")
+    parser.add_argument("--bank", type=int, default=300, help="Precomputed support embeddings per training dataset")
+    parser.add_argument("--guide", type=float, default=0.1, help="Weight of the pull toward the specialist direction")
+    parser.add_argument("--guide-min-val-gain", type=float, default=2.0)
+    parser.add_argument("--val-context", type=int, default=10, help="Support episodes per val dataset embedding")
+    parser.add_argument("--val-episodes", type=int, default=50, help="Per val dataset per check")
+    parser.add_argument("--test-episodes", type=int, default=200)
+    args = parser.parse_args()
+    contexts = [int(x) for x in args.context.split(",")]
+
+    study = args.study
+    settings = json.loads((study / "settings.json").read_text())
+    split = json.loads((study / "split.json").read_text())
+    classes = json.loads((study / "class_split.json").read_text())
+    seed, Ns = settings["seed"], [int(x) for x in settings["support_episodes"].split(",")]
+    train_keys, val_keys, test_keys = split["train"], split["val"], split["test"]
+    out = study / f"learned_init_{args.conditioning}_r{args.rank}"
+    out.mkdir(exist_ok=True)
+    save_json(out / "settings.json", {k: v for k, v in vars(args).items() if k not in ("config", "data", "study")},
+              match=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    cfg = json.loads(args.config.read_text())
+    cfg["shot"] = settings["shot"]
+    keys = sorted(k for group in cfg["domains"].values() for k in group)
+    album = Album(args.data, {**cfg, "domains": {k: [k] for k in keys}}, {"source": [], "validation": keys, "test": []})
+    for k in keys:
+        album.classes[k] = classes[k]
+
+    net = new_encoder(device)
+    load = lambda p: torch.load(p, map_location=device, weights_only=True)
+    root = load(study / "root.pt")["model"]
+    for v in root.values():
+        v.requires_grad_(False)
+    net.load_state_dict(root)
+    net.eval()
+    conv_names = [n for n, p in net.named_parameters() if p.dim() == 4]
+    targets = torch.arange(5, device=device).repeat_interleave(cfg["query"])
+
+    # Specialist directions (conv layers) for the guide loss: only specialists that gained on their own val classes
+    guide_delta = {}
+    if args.guide > 0:
+        for k in train_keys:
+            saved = load(study / "specialists" / f"{k}.pt")
+            if saved["val_pct"] - saved["history"][0]["val_pct"] >= args.guide_min_val_gain:
+                guide_delta[k] = {n: saved["model"][n] - root[n] for n in conv_names}
+        log("Guide specialists:", sorted(guide_delta))
+
+    def support(key, n):  # identical to unseen_study.py: the first n of the dataset's support episodes
+        rng = stream(seed, "support", key)
+        return [album.episode(key, "train", rng, device) for _ in range(n)]
+
+    # Embeddings: training datasets get a bank of single support-set embeddings to draw from
+    bank_path = out / "embedding_bank.npz"
+    if bank_path.is_file():
+        saved = np.load(bank_path, allow_pickle=False)
+        bank = {k: saved[k] for k in train_keys}
+    else:
+        bank = {}
+        for k in train_keys:
+            rng = stream(seed, "learned bank", k)
+            bank[k] = np.stack([embedding(net, album.episode(k, "train", rng, device)[0]) for _ in range(args.bank)])
+        np.savez_compressed(bank_path, **bank)
+    center = np.mean([bank[k].mean(0) for k in train_keys], axis=0)
+
+    def as_input(vectors):
+        return torch.tensor(np.mean(vectors, axis=0) - center, dtype=torch.float32, device=device)
+
+    def dataset_input(key, n):
+        return as_input([embedding(net, s) for s, _, _ in support(key, n)])
+
+    model = LowRankInit(root, conv_names, args.rank, len(center), args.hidden, args.conditioning)
+    log(f"Learned parameters: {sum(p.numel() for p in model.parameters()):,} "
+        f"(code: {len(conv_names) * args.rank} numbers over {len(conv_names)} conv layers)")
+
+    def adapted(e):
+        d = model.deltas(e)
+        return {**root, **{n: root[n] + d[n] for n in conv_names}}, d
+
+    @torch.no_grad()
+    def accuracy(params, key, rng_name, episodes):
+        rng = stream(seed, rng_name, key)
+        acc = []
+        for _ in range(episodes):
+            s, q, _ = album.episode(key, "test", rng, device)
+            logits = protonet_logits(functional_call(net, params, (torch.cat([s, q]),)), cfg)
+            acc.append((logits.argmax(1) == targets).float().mean().item() * 100)
+        return np.array(acc)
+
+    val_inputs = {k: dataset_input(k, args.val_context) for k in val_keys}
+    val_root = {k: accuracy(root, k, "learned val", args.val_episodes).mean() for k in val_keys}
+
+    def validate():
+        model.eval()
+        with torch.no_grad():
+            gains = [accuracy(adapted(val_inputs[k])[0], k, "learned val", args.val_episodes).mean() - val_root[k]
+                     for k in val_keys]
+        model.train()
+        return float(np.mean(gains))
+
+    # ---------------- training ----------------
+    model_path, progress = out / "model.pt", out / "model_progress.pt"
+    if model_path.is_file():
+        best_state = load(model_path)["model"]
+        log("Learned model: loaded")
+    else:
+        optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+        start, best, best_step, waited, history = 0, validate(), 0, 0, []
+        best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        if progress.is_file():
+            saved = load(progress)
+            model.load_state_dict(saved["model"])
+            optimizer.load_state_dict(saved["optimizer"])
+            start, best, best_step, waited, history, best_state = (saved["step"], saved["best"], saved["best_step"],
+                                                                   saved["waited"], saved["history"], saved["best_state"])
+            log(f"Resuming at step {start}")
+        else:
+            log(f"step 0: val gain {best:+.2f} pp")
+        model.train()
+        losses, cosines = [], []
+        for step in range(start + 1, args.updates + 1):
+            rng = stream(seed, "learned train", step)
+            optimizer.zero_grad(set_to_none=True)
+            for _ in range(args.episodes_per_update):
+                key = str(rng.choice(train_keys))
+                n = int(rng.choice(contexts))
+                e = as_input(bank[key][rng.choice(len(bank[key]), n, replace=False)])
+                s, q, _ = album.episode(key, "test", rng, device)  # classes the root never trained on
+                params, d = adapted(e)
+                loss = F.cross_entropy(protonet_logits(functional_call(net, params, (torch.cat([s, q]),)), cfg), targets)
+                losses.append(loss.item())
+                if key in guide_delta:
+                    norm_d = torch.sqrt(sum(d[n].square().sum() for n in conv_names))
+                    if norm_d.item() > 1e-6:  # the change starts at exactly zero; a cosine needs a direction
+                        dot = sum((d[n] * guide_delta[key][n]).sum() for n in conv_names)
+                        norm_g = torch.sqrt(sum(guide_delta[key][n].square().sum() for n in conv_names))
+                        cos = dot / (norm_d * norm_g)
+                        cosines.append(cos.item())
+                        loss = loss + args.guide * (1 - cos)
+                (loss / args.episodes_per_update).backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 10)
+            optimizer.step()
+            if step % args.validate_every and step != args.updates:
+                continue
+            score = validate()
+            history.append({"step": step, "val_gain_pp": score, "loss": float(np.mean(losses)),
+                            "guide_cos": float(np.mean(cosines)) if cosines else None})
+            losses, cosines = [], []
+            if score > best:
+                best, best_step, waited = score, step, 0
+                best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            else:
+                waited += 1
+            with torch.no_grad():
+                size = float(np.sqrt(sum(v.square().sum().item() for v in adapted(val_inputs[val_keys[0]])[1].values())))
+            log(f"step {step}/{args.updates} loss {history[-1]['loss']:.3f} guide cos {history[-1]['guide_cos']} "
+                f"|delta| {size:.2f} val gain {score:+.2f} pp (best {best:+.2f} at {best_step})")
+            if waited >= args.patience:
+                log(f"Early stop after {args.patience} checks without improvement")
+                break
+            save_state(progress, {"model": model.state_dict(), "optimizer": optimizer.state_dict(), "step": step,
+                                  "best": best, "best_step": best_step, "waited": waited, "history": history,
+                                  "best_state": best_state})
+        save_state(model_path, {"model": best_state, "best_step": best_step, "val_gain_pp": best, "history": history})
+        progress.unlink(missing_ok=True)
+    model.load_state_dict(best_state)
+    model.eval()
+
+    # ---------------- test ----------------
+    ft = {}
+    if (study / "selected_start_ft.json").is_file():
+        chosen = json.loads((study / "selected_start_ft.json").read_text())
+        ft = {n: chosen[f"root+ft N={n}"] for n in Ns if f"root+ft N={n}" in chosen}
+    cfg_one = {**cfg, "episodes_per_update": 1}
+    tune_net = new_encoder(device)
+
+    def finetune(start, episodes, lr, passes):
+        tune_net.load_state_dict(start)
+        tune_net.train()
+        optimizer = torch.optim.Adam(tune_net.parameters(), lr=lr)
+        for _ in range(passes):
+            for episode in episodes:
+                protonet_step(tune_net, optimizer, [episode], cfg_one)
+        return {k: v.detach().clone() for k, v in tune_net.state_dict().items()}
+
+    test_csv = out / "test_episodes.csv"
+    if test_csv.is_file():
+        test = pd.read_csv(test_csv)
+        log("Test: loaded")
+    else:
+        rows = []
+        for key in test_keys:
+            episodes = support(key, max(Ns))
+            arms = {"root": root}
+            with torch.no_grad():
+                for n in Ns:
+                    arms[f"learned N={n}"] = {k: v.detach().clone() for k, v in adapted(dataset_input(key, n))[0].items()}
+            for n, c in ft.items():
+                arms[f"root+ft N={n}"] = finetune(root, episodes[:n], c["lr"], int(c["passes"]))
+                arms[f"learned+ft N={n}"] = finetune(arms[f"learned N={n}"], episodes[:n], c["lr"], int(c["passes"]))
+            acc = {a: accuracy(p, key, "test", args.test_episodes) for a, p in arms.items()}  # unseen_study episodes
+            rows += [{"dataset": key, "episode": i, **{f"{a}_acc": acc[a][i] for a in arms}}
+                     for i in range(args.test_episodes)]
+            log(f"Test: {key} done")
+        test = pd.DataFrame(rows)
+        test.to_csv(test_csv, index=False)
+
+    arms = [c[:-4] for c in test.columns if c.endswith("_acc") and c != "root_acc"]
+    pairs = [(f"learned+ft N={n}", f"root+ft N={n}") for n in ft]
+    report = []
+    for key in test_keys:
+        g = test[test.dataset == key]
+        row = {"dataset": key, "type": split["type"][key], "distance_to_train": split["distance_to_train"][key],
+               "train_classes": len(classes[key]["train"]), "root_pct": g["root_acc"].mean()}
+        for a in arms:
+            diff = paired_difference(g[f"{a}_acc"].values, g["root_acc"].values, stream(seed, "bootstrap", key, a))
+            row[f"{a} gain"], row[f"{a} ci"] = diff["mean_pp"], [round(x, 2) for x in diff["ci95_pp"]]
+        for a, b in pairs:
+            diff = paired_difference(g[f"{a}_acc"].values, g[f"{b}_acc"].values, stream(seed, "bootstrap pair", key, a))
+            row[f"{a} minus {b}"], row[f"{a} minus {b} ci"] = diff["mean_pp"], [round(x, 2) for x in diff["ci95_pp"]]
+        report.append(row)
+    report = pd.DataFrame(report)
+    report.round(3).to_csv(out / "report_test.csv", index=False)
+    gains = [f"{a} gain" for a in arms]
+    deltas = [f"{a} minus {b}" for a, b in pairs]
+    summary = {"conditioning": args.conditioning, "rank": args.rank,
+               "mean_gain_pp": report[gains].mean().round(3).to_dict(),
+               "mean_difference_pp": report[deltas].mean().round(3).to_dict(),
+               "near_mean_gain_pp": report[report["type"] == "near"][gains].mean().round(3).to_dict(),
+               "far_mean_gain_pp": report[report["type"] == "far"][gains].mean().round(3).to_dict()}
+    save_json(out / "summary.json", summary)
+    with pd.option_context("display.max_columns", None, "display.width", 250):
+        print(report[["dataset", "type", "train_classes", *gains, *deltas]].round(2).to_string(index=False))
+    print("\nSummary:", json.dumps(summary, indent=2))
+    log("Saved to", out)
+
+
+if __name__ == "__main__":
+    main()
