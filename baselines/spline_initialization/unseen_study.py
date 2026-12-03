@@ -20,6 +20,22 @@ Methods compared on the same paired test episodes:
               shared = mean weight change (specialist - root) of the source specialists
   own         the dataset's own specialist (all its train classes); reference only, never used
 
+Second phase (starting points for fine-tuning): the same plain fine-tuning, but started from
+  root        the root itself (root + finetune)
+  gradient    root + d * gradient direction
+  mix         root + d * (start_alpha * gradient + (1 - start_alpha) * shared)
+Start step d, learning rate and passes are chosen per N and per start on the val datasets, then
+applied unchanged to the test datasets. This asks whether the built point is a better start than the root.
+
+Third phase (embedding formula): the new dataset's starting point is computed from its embedding alone,
+  theta_new = root + d * unit( sum_j w_j(e_new) * (specialist_j - root) ),
+  e = mean root embedding of support sets (training datasets: their train classes; a new dataset: its
+  N support episodes), centered on the training datasets' mean; j runs over the training specialists
+  that learned something (own-val gain over step 0 >= --formula-min-val-gain);
+  w_j(e) = softmax(cos(e, e_j) / tau), or the 3 nearest with equal weight (knn3), or uniform.
+tau and d are chosen per N on the val datasets (one step), then d, learning rate and passes for
+formula + fine-tuning with that tau. Test: formula alone and formula + fine-tuning vs root + fine-tuning.
+
 Settings (alpha, d, fine-tuning learning rate and passes) are chosen per N on the val datasets
 by mean gain over the root, then applied unchanged to the test datasets.
 
@@ -35,7 +51,7 @@ import torch
 from torch.nn import functional as F
 
 from episodes import Album, stream
-from learner import new_encoder
+from learner import embedding, new_encoder
 from run import paired_difference, save_json, save_state
 from specialist_study import (accuracy_on, log, protonet_logits, protonet_score, protonet_step, split_classes,
                               train_model)
@@ -105,6 +121,16 @@ def main():
     parser.add_argument("--ft-passes", default="1,5", help="Fine-tuning passes over the N episodes")
     parser.add_argument("--tune-episodes", type=int, default=100, help="Per val dataset per setting")
     parser.add_argument("--test-episodes", type=int, default=200, help="Per test dataset")
+    parser.add_argument("--start-steps", default="2,5,8", help="Step sizes of the built starting points")
+    parser.add_argument("--start-alpha", type=float, default=0.6, help="Gradient weight of the mix start")
+    parser.add_argument("--start-ft-lrs", default="1e-4,3e-5", help="Fine-tuning learning rates (all starts)")
+    parser.add_argument("--start-ft-passes", default="5,10", help="Fine-tuning passes (all starts)")
+    parser.add_argument("--formula-weights", default="0.02,0.05,0.1,0.3,knn3,uniform",
+                        help="Softmax temperatures tau, plus knn3 and uniform")
+    parser.add_argument("--formula-steps", default="2,5,8,12", help="Step sizes of the formula start")
+    parser.add_argument("--formula-min-val-gain", type=float, default=2.0,
+                        help="A training specialist joins the formula if its own-val gain over step 0 is at least this")
+    parser.add_argument("--formula-embed-episodes", type=int, default=50, help="Support sets per training dataset")
     args = parser.parse_args()
     args.updates = (args.specialist_updates, args.root_updates)  # index 1 = root (train_model)
     args.every = (args.specialist_validate_every, args.root_validate_every)
@@ -118,7 +144,9 @@ def main():
     out = args.output / "unseen_study" / f"protonet_seed{args.seed}_split{args.split_seed}_{args.shot}shot"
     (out / "specialists").mkdir(parents=True, exist_ok=True)
     settings = {k: v for k, v in vars(args).items()
-                if k not in ("config", "data", "output", "neutral_embeddings", "updates", "every", "patience")}
+                if k not in ("config", "data", "output", "neutral_embeddings", "updates", "every", "patience",
+                             "start_steps", "start_alpha", "start_ft_lrs", "start_ft_passes", "formula_weights",
+                             "formula_steps", "formula_min_val_gain", "formula_embed_episodes")}
     settings.update({k: cfg[k] for k in ("query", "outer_lr", "episodes_per_update")})
     save_json(out / "settings.json", settings, match=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -165,7 +193,7 @@ def main():
                        root_validate)["model"]
 
     # ---------------- specialists: source (used) and test (reference only) ----------------
-    bank = {}
+    bank, val_gain = {}, {}
     for i, key in enumerate(train_keys + test_keys):
         def sampler(step, key=key):
             for j in range(cfg["episodes_per_update"]):
@@ -181,8 +209,10 @@ def main():
 
         role = "source" if key in train_keys else "test reference"
         log(f"Specialist {i + 1}/{len(train_keys) + len(test_keys)}: {key} ({role})")
-        bank[key] = train_model(key, net, root, args.specialist_lr, cfg, args, device,
-                                out / "specialists" / f"{key}.pt", sampler, validate)["model"]
+        saved = train_model(key, net, root, args.specialist_lr, cfg, args, device,
+                            out / "specialists" / f"{key}.pt", sampler, validate)
+        bank[key] = saved["model"]
+        val_gain[key] = float(saved["val_pct"] - saved["history"][0]["val_pct"])
 
     # ---------------- directions ----------------
     names = [n for n, _ in net.named_parameters()]
@@ -223,8 +253,8 @@ def main():
         m = len(episodes)
         return unit({n: -(s1[n] / m) / ((s2[n] / m).sqrt() + 1e-8) for n in names})
 
-    def finetune(episodes, lr, passes):
-        net.load_state_dict(root)
+    def finetune(episodes, lr, passes, start=None):
+        net.load_state_dict(root if start is None else start)
         net.train()
         optimizer = torch.optim.Adam(net.parameters(), lr=lr)
         for _ in range(passes):
@@ -348,6 +378,320 @@ def main():
     print("\nSummary:", json.dumps(summary, indent=2))
     log("Saved to", out)
 
+    # ---------------- second phase: built points as starting points for fine-tuning ----------------
+    start_steps = floats(args.start_steps)
+    start_lrs, start_passes = floats(args.start_ft_lrs), floats(args.start_ft_passes, int)
+
+    def starts(episodes):
+        g = gradient(episodes)
+        m = unit({k: args.start_alpha * g[k] + (1 - args.start_alpha) * shared[k] for k in names})
+        built = {("root", 0.0): root}
+        for d in start_steps:
+            built[("gradient", d)] = step_from_root(g, d)
+            built[("mix", d)] = step_from_root(m, d)
+        return built
+
+    # Saved results are reused only if this phase's settings are unchanged.
+    save_json(out / "settings_phase2.json", {"Ns": Ns, "start_steps": start_steps, "start_alpha": args.start_alpha,
+                                             "start_ft_lrs": start_lrs, "start_ft_passes": start_passes,
+                                             "tune_episodes": args.tune_episodes, "test_episodes": args.test_episodes},
+              match=True)
+    sgrid_csv = out / "val_grid_start_ft.csv"
+    if sgrid_csv.is_file():
+        sgrid = pd.read_csv(sgrid_csv)
+        log("Start + fine-tune grid: loaded")
+    else:
+        rows = []
+        for key in val_keys:
+            episodes = support(key, max(Ns))
+            for n in Ns:
+                arms, meta = {"root": root}, {}
+                for (start, d), state in starts(episodes[:n]).items():
+                    for lr in start_lrs:
+                        for p in start_passes:
+                            name = f"{start} d={d} + ft lr={lr} passes={p}"
+                            arms[name] = finetune(episodes[:n], lr, p, state)
+                            meta[name] = {"start": start, "N": n, "step": d, "lr": lr, "passes": p}
+                acc = evaluate(arms, key, "tune", args.tune_episodes)
+                rows += [{"dataset": key, **m, "gain_pp": float((acc[a] - acc["root"]).mean())} for a, m in meta.items()]
+                del arms
+            log(f"Start + fine-tune grid: {key} done")
+        sgrid = pd.DataFrame(rows)
+        sgrid.to_csv(sgrid_csv, index=False)
+
+    chosen = {}
+    for n in Ns:
+        for start in ("root", "gradient", "mix"):
+            part = sgrid[(sgrid.start == start) & (sgrid.N == n)].groupby(["step", "lr", "passes"])["gain_pp"].mean()
+            d, lr, p = part.idxmax()
+            chosen[f"{start}+ft N={n}"] = {"start": start, "N": n, "step": float(d), "lr": float(lr),
+                                            "passes": int(p), "val_gain_pp": float(part.max())}
+    save_json(out / "selected_start_ft.json", chosen)
+    log("Selected on validation (start + fine-tune):", json.dumps(chosen))
+
+    stest_csv = out / "test_episodes_start_ft.csv"
+    if stest_csv.is_file():
+        stest = pd.read_csv(stest_csv)
+        log("Start + fine-tune test: loaded")
+    else:
+        rows = []
+        for key in test_keys:
+            episodes = support(key, max(Ns))
+            arms = {"root": root, "own": bank[key]}
+            for n in Ns:
+                built = starts(episodes[:n])
+                base = chosen[f"root+ft N={n}"]
+                for name, c in chosen.items():
+                    if c["N"] == n:
+                        arms[name] = finetune(episodes[:n], c["lr"], c["passes"], built[(c["start"], c["step"])])
+                        if c["start"] != "root":  # same start, root's fine-tuning settings: isolates the start
+                            arms[f"{c['start']}+ft(root settings) N={n}"] = finetune(
+                                episodes[:n], base["lr"], base["passes"], built[(c["start"], c["step"])])
+            acc = evaluate(arms, key, "test", args.test_episodes)  # same episodes as the first test
+            rows += [{"dataset": key, "episode": e, **{f"{a}_acc": acc[a][e] for a in arms}}
+                     for e in range(args.test_episodes)]
+            del arms
+            log(f"Start + fine-tune test: {key} done")
+        stest = pd.DataFrame(rows)
+        stest.to_csv(stest_csv, index=False)
+
+    s_arms = [c[:-4] for c in stest.columns if c.endswith("_acc") and c != "root_acc"]
+    sreport = []
+    for key in test_keys:
+        g = stest[stest.dataset == key]
+        row = {"dataset": key, "type": split["type"][key], "distance_to_train": split["distance_to_train"][key],
+               "train_classes": len(classes[key]["train"]), "root_pct": g["root_acc"].mean()}
+        for a in s_arms:
+            diff = paired_difference(g[f"{a}_acc"].values, g["root_acc"].values, stream(args.seed, "bootstrap", key, a))
+            row[f"{a} gain"], row[f"{a} ci"] = diff["mean_pp"], [round(x, 2) for x in diff["ci95_pp"]]
+        for n in Ns:
+            for start in ("gradient", "mix"):
+                diff = paired_difference(g[f"{start}+ft N={n}_acc"].values, g[f"root+ft N={n}_acc"].values,
+                                         stream(args.seed, "bootstrap start", key, start, n))
+                row[f"{start}+ft minus root+ft N={n}"] = diff["mean_pp"]
+                row[f"{start}+ft minus root+ft N={n} ci"] = [round(x, 2) for x in diff["ci95_pp"]]
+        sreport.append(row)
+    sreport = pd.DataFrame(sreport)
+    sreport.round(3).to_csv(out / "report_test_start_ft.csv", index=False)
+    sgains = [f"{a} gain" for a in s_arms]
+    deltas = [f"{s}+ft minus root+ft N={n}" for n in Ns for s in ("gradient", "mix")]
+    ssummary = {
+        "selected": chosen,
+        "mean_gain_pp": sreport[sgains].mean().round(3).to_dict(),
+        "start_minus_root_start_pp": sreport[deltas].mean().round(3).to_dict(),
+        "start_beats_root_start_datasets": {c: int((sreport[c] > 0).sum()) for c in deltas},
+        "near_start_minus_root_start_pp": sreport[sreport["type"] == "near"][deltas].mean().round(3).to_dict(),
+        "far_start_minus_root_start_pp": sreport[sreport["type"] == "far"][deltas].mean().round(3).to_dict(),
+    }
+    save_json(out / "summary_start_ft.json", ssummary)
+    with pd.option_context("display.max_columns", None, "display.width", 250):
+        print("\nStart + fine-tune, gain over root (pp):")
+        print(sreport[["dataset", "type", "train_classes", *sgains]].sort_values("dataset").round(2).to_string(index=False))
+        print("\nBuilt start minus root start (both fine-tuned, pp):")
+        print(sreport[["dataset", "type", *deltas]].round(2).to_string(index=False))
+    print("\nSummary (start + fine-tune):", json.dumps(ssummary, indent=2))
+    log("Saved to", out)
+
+    # ---------------- third phase: starting point from the embedding formula ----------------
+    variants = args.formula_weights.split(",")
+    if "uniform" not in variants:
+        variants.append("uniform")
+    emb_variants = [v for v in variants if v != "uniform"]
+    f_steps = floats(args.formula_steps)
+    pool = [k for k in train_keys if val_gain[k] >= args.formula_min_val_gain]
+    if not pool:
+        raise RuntimeError(f"No training specialist has an own-val gain >= {args.formula_min_val_gain}; "
+                           f"gains: { {k: round(v, 2) for k, v in val_gain.items() if k in train_keys} }")
+    log("Formula pool (own-val gain over step 0):", {k: round(val_gain[k], 2) for k in pool})
+    save_json(out / "settings_phase3.json", {"Ns": Ns, "variants": variants, "formula_steps": f_steps,
+                                             "formula_min_val_gain": args.formula_min_val_gain,
+                                             "formula_embed_episodes": args.formula_embed_episodes, "pool": pool,
+                                             "start_steps": start_steps, "start_ft_lrs": start_lrs,
+                                             "start_ft_passes": start_passes, "tune_episodes": args.tune_episodes,
+                                             "test_episodes": args.test_episodes}, match=True)
+    pool_delta = {k: {n: bank[k][n] - root[n] for n in names} for k in pool}
+
+    emb_net = new_encoder(device)
+    emb_net.load_state_dict(root)
+    emb_net.eval()
+
+    def embed(episodes):
+        return np.mean([embedding(emb_net, s) for s, _, _ in episodes], axis=0)
+
+    def to_unit(v):
+        size = np.linalg.norm(v)
+        if size == 0:
+            raise RuntimeError("Zero-length centered embedding")
+        return v / size
+
+    train_emb = {}
+    for k in train_keys:
+        rng = stream(args.seed, "formula embed", k)
+        train_emb[k] = embed([album.episode(k, "train", rng, device) for _ in range(args.formula_embed_episodes)])
+    center = np.mean([train_emb[k] for k in train_keys], axis=0)
+    pool_unit = np.stack([to_unit(train_emb[k] - center) for k in pool])
+
+    def formula_weights(e, variant):
+        sims = pool_unit @ to_unit(e - center)
+        if variant == "uniform":
+            w = np.full(len(pool), 1 / len(pool))
+        elif variant == "knn3":
+            top = np.argsort(-sims)[:min(3, len(pool))]
+            w = np.zeros(len(pool))
+            w[top] = 1 / len(top)
+        else:
+            z = sims / float(variant)
+            w = np.exp(z - z.max())
+            w /= w.sum()
+        return w, sims
+
+    def formula_direction(e, variant):
+        w, _ = formula_weights(e, variant)
+        return unit({n: sum(float(w[j]) * pool_delta[k][n] for j, k in enumerate(pool) if w[j] > 0) for n in names})
+
+    # Stage A (one step): weighting rule and step size, every rule including uniform
+    fgrid_csv = out / "val_grid_formula.csv"
+    if fgrid_csv.is_file():
+        fgrid = pd.read_csv(fgrid_csv, dtype={"weights": str})
+        log("Formula grid: loaded")
+    else:
+        rows = []
+        for key in val_keys:
+            episodes = support(key, max(Ns))
+            for n in Ns:
+                e = embed(episodes[:n])
+                arms, meta = {"root": root}, {}
+                for v in variants:
+                    u = formula_direction(e, v)
+                    for d in f_steps:
+                        arms[f"{v} d={d}"] = step_from_root(u, d)
+                        meta[f"{v} d={d}"] = {"N": n, "weights": v, "step": d}
+                acc = evaluate(arms, key, "tune", args.tune_episodes)
+                rows += [{"dataset": key, **m, "gain_pp": float((acc[a] - acc["root"]).mean())} for a, m in meta.items()]
+                del arms
+            log(f"Formula grid: {key} done")
+        fgrid = pd.DataFrame(rows)
+        fgrid.to_csv(fgrid_csv, index=False)
+
+    # "formula" = best embedding-based rule; "uniform" = same pool, no embedding; each with its own step
+    formula = {}
+    for n in Ns:
+        part = fgrid[(fgrid.N == n) & fgrid.weights.isin(emb_variants)].groupby(["weights", "step"])["gain_pp"].mean()
+        v, d = part.idxmax()
+        formula[f"formula N={n}"] = {"N": n, "weights": str(v), "step": float(d), "val_gain_pp": float(part.max())}
+        part = fgrid[(fgrid.N == n) & (fgrid.weights == "uniform")].groupby("step")["gain_pp"].mean()
+        formula[f"uniform N={n}"] = {"N": n, "weights": "uniform", "step": float(part.idxmax()),
+                                     "val_gain_pp": float(part.max())}
+
+    # Stage B (start + fine-tuning): step, learning rate and passes for both kinds
+    fftgrid_csv = out / "val_grid_formula_ft.csv"
+    if fftgrid_csv.is_file():
+        fftgrid = pd.read_csv(fftgrid_csv)
+        log("Formula + fine-tune grid: loaded")
+    else:
+        rows = []
+        for key in val_keys:
+            episodes = support(key, max(Ns))
+            for n in Ns:
+                e = embed(episodes[:n])
+                arms, meta = {"root": root}, {}
+                for kind in ("formula", "uniform"):
+                    u = formula_direction(e, formula[f"{kind} N={n}"]["weights"])
+                    for d in start_steps:
+                        for lr in start_lrs:
+                            for p in start_passes:
+                                name = f"{kind} d={d} lr={lr} passes={p}"
+                                arms[name] = finetune(episodes[:n], lr, p, step_from_root(u, d))
+                                meta[name] = {"kind": kind, "N": n, "step": d, "lr": lr, "passes": p}
+                acc = evaluate(arms, key, "tune", args.tune_episodes)
+                rows += [{"dataset": key, **m, "gain_pp": float((acc[a] - acc["root"]).mean())} for a, m in meta.items()]
+                del arms
+            log(f"Formula + fine-tune grid: {key} done")
+        fftgrid = pd.DataFrame(rows)
+        fftgrid.to_csv(fftgrid_csv, index=False)
+
+    for n in Ns:
+        for kind in ("formula", "uniform"):
+            part = fftgrid[(fftgrid.N == n) & (fftgrid.kind == kind)].groupby(["step", "lr", "passes"])["gain_pp"].mean()
+            d, lr, p = part.idxmax()
+            formula[f"{kind}+ft N={n}"] = {"N": n, "weights": formula[f"{kind} N={n}"]["weights"], "step": float(d),
+                                           "lr": float(lr), "passes": int(p), "val_gain_pp": float(part.max())}
+    save_json(out / "selected_formula.json", formula)
+    log("Selected on validation (formula):", json.dumps(formula))
+
+    ftest_csv = out / "test_episodes_formula.csv"
+    if ftest_csv.is_file():
+        ftest = pd.read_csv(ftest_csv)
+        log("Formula test: loaded")
+    else:
+        rows, used = [], {}
+        for key in test_keys:
+            episodes = support(key, max(Ns))
+            arms = {"root": root, "own": bank[key]}
+            used[key] = {}
+            for n in Ns:
+                e = embed(episodes[:n])
+                base = chosen[f"root+ft N={n}"]
+                arms[f"root+ft N={n}"] = finetune(episodes[:n], base["lr"], base["passes"])
+                for kind in ("formula", "uniform"):
+                    one, ft = formula[f"{kind} N={n}"], formula[f"{kind}+ft N={n}"]
+                    u = formula_direction(e, one["weights"])
+                    arms[f"{kind} N={n}"] = step_from_root(u, one["step"])
+                    arms[f"{kind}+ft N={n}"] = finetune(episodes[:n], ft["lr"], ft["passes"], step_from_root(u, ft["step"]))
+                    arms[f"{kind}+ft(root settings) N={n}"] = finetune(episodes[:n], base["lr"], base["passes"],
+                                                                      step_from_root(u, ft["step"]))
+                w, sims = formula_weights(e, formula[f"formula N={n}"]["weights"])
+                used[key][f"N={n}"] = {pool[j]: {"weight": round(float(w[j]), 4), "similarity": round(float(sims[j]), 3)}
+                                       for j in np.argsort(-w) if w[j] > 0}
+            acc = evaluate(arms, key, "test", args.test_episodes)  # same episodes as the earlier tests
+            rows += [{"dataset": key, "episode": i, **{f"{a}_acc": acc[a][i] for a in arms}}
+                     for i in range(args.test_episodes)]
+            del arms
+            log(f"Formula test: {key} done")
+        save_json(out / "formula_weights_test.json", used)
+        ftest = pd.DataFrame(rows)
+        ftest.to_csv(ftest_csv, index=False)
+
+    f_arms = [c[:-4] for c in ftest.columns if c.endswith("_acc") and c != "root_acc"]
+    comparisons = {f"N={n}": [(f"formula N={n}", f"uniform N={n}"),
+                              (f"formula+ft N={n}", f"uniform+ft N={n}"),
+                              (f"formula+ft N={n}", f"root+ft N={n}"),
+                              (f"formula+ft(root settings) N={n}", f"root+ft N={n}"),
+                              (f"uniform+ft N={n}", f"root+ft N={n}")] for n in Ns}
+    freport = []
+    for key in test_keys:
+        g = ftest[ftest.dataset == key]
+        row = {"dataset": key, "type": split["type"][key], "distance_to_train": split["distance_to_train"][key],
+               "train_classes": len(classes[key]["train"]), "root_pct": g["root_acc"].mean()}
+        for a in f_arms:
+            diff = paired_difference(g[f"{a}_acc"].values, g["root_acc"].values, stream(args.seed, "bootstrap", key, a))
+            row[f"{a} gain"], row[f"{a} ci"] = diff["mean_pp"], [round(x, 2) for x in diff["ci95_pp"]]
+        for pairs in comparisons.values():
+            for a, b in pairs:
+                diff = paired_difference(g[f"{a}_acc"].values, g[f"{b}_acc"].values,
+                                         stream(args.seed, "bootstrap pair", key, a, b))
+                row[f"{a} minus {b}"], row[f"{a} minus {b} ci"] = diff["mean_pp"], [round(x, 2) for x in diff["ci95_pp"]]
+        freport.append(row)
+    freport = pd.DataFrame(freport)
+    freport.round(3).to_csv(out / "report_test_formula.csv", index=False)
+    fgains = [f"{a} gain" for a in f_arms]
+    fdeltas = [f"{a} minus {b}" for pairs in comparisons.values() for a, b in pairs]
+    fsummary = {
+        "pool": pool, "selected": formula,
+        "mean_gain_pp": freport[fgains].mean().round(3).to_dict(),
+        "mean_difference_pp": freport[fdeltas].mean().round(3).to_dict(),
+        "first_beats_second_datasets": {c: int((freport[c] > 0).sum()) for c in fdeltas},
+        "near_mean_difference_pp": freport[freport["type"] == "near"][fdeltas].mean().round(3).to_dict(),
+        "far_mean_difference_pp": freport[freport["type"] == "far"][fdeltas].mean().round(3).to_dict(),
+    }
+    save_json(out / "summary_formula.json", fsummary)
+    with pd.option_context("display.max_columns", None, "display.width", 250):
+        print("\nEmbedding formula, gain over root (pp):")
+        print(freport[["dataset", "type", "train_classes", *fgains]].round(2).to_string(index=False))
+        print("\nPaired differences (pp):")
+        print(freport[["dataset", "type", *fdeltas]].round(2).T.to_string(header=False))
+    print("\nSummary (formula):", json.dumps(fsummary, indent=2))
+    log("Saved to", out)
 
 if __name__ == "__main__":
     main()
