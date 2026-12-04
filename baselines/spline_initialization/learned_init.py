@@ -22,6 +22,12 @@ episodes as unseen_study.py: root, learned start, and both + fine-tuning with th
 chosen in unseen_study (selected_start_ft.json, if present).
 Results go to <study>/learned_init_<conditioning>_r<rank>[_<tag>]/. The summary also reports the best
 validation gain, the value to compare training settings by (never the test).
+
+--swap-test (needs a trained model; no training): for each test dataset (target) and each test dataset
+(source), the learned start is built from the SOURCE's embedding (its own --swap-n support episodes),
+then fine-tuned on the TARGET's support episodes with the root's settings and evaluated on the target's
+test episodes. Only the embedding changes, so own source vs. the other sources shows whether matching
+the embedding to the dataset produces the gain. Results go to <out>/swap_test_N<n>/.
 """
 import argparse
 import json
@@ -64,6 +70,81 @@ class LowRankInit(nn.Module):
         return {n: ((self.A[i] * c[i]) @ self.B[i]).view(self.shapes[i]) for i, n in enumerate(self.names)}
 
 
+def swap(args, out, study, test_keys, split, ft, root, support, dataset_input, adapted, finetune, accuracy, seed):
+    """Embedding swap test: target's data and episodes fixed, only the embedding's source dataset changes."""
+    n = args.swap_n
+    if n not in ft:
+        raise ValueError(f"No root fine-tuning settings for N={n} in {study / 'selected_start_ft.json'}")
+    lr, passes = ft[n]["lr"], int(ft[n]["passes"])
+    folder = out / f"swap_test_N{n}"
+    folder.mkdir(exist_ok=True)
+    episodes_csv = folder / "swap_episodes.csv"
+    if episodes_csv.is_file():
+        table = pd.read_csv(episodes_csv)
+        log("Swap test: loaded")
+    else:
+        with torch.no_grad():
+            starts = {src: {k: v.detach().clone() for k, v in adapted(dataset_input(src, n))[0].items()}
+                      for src in test_keys}
+        rows = []
+        for target in test_keys:
+            episodes = support(target, n)
+            arms = {"root": root, "root+ft": finetune(root, episodes, lr, passes)}
+            for src in test_keys:
+                arms[f"start[{src}]"] = starts[src]
+                arms[f"start[{src}]+ft"] = finetune(starts[src], episodes, lr, passes)
+            acc = {a: accuracy(p, target, "test", args.test_episodes) for a, p in arms.items()}
+            rows += [{"target": target, "episode": i, **{f"{a}_acc": acc[a][i] for a in arms}}
+                     for i in range(args.test_episodes)]
+            del arms
+            log(f"Swap test: {target} done")
+        table = pd.DataFrame(rows)
+        table.to_csv(episodes_csv, index=False)
+
+    report, matrix = [], {"alone": {}, "ft": {}}
+    for target in test_keys:
+        g = table[table.target == target]
+        row = {"target": target, "type": split["type"][target], "root_pct": g["root_acc"].mean(),
+               "root+ft_pct": g["root+ft_acc"].mean()}
+        for kind, suffix in (("alone", ""), ("ft", "+ft")):
+            own = g[f"start[{target}]{suffix}_acc"].values
+            others = np.mean([g[f"start[{src}]{suffix}_acc"].values for src in test_keys if src != target], axis=0)
+            means = {src: g[f"start[{src}]{suffix}_acc"].mean() for src in test_keys}
+            matrix[kind][target] = means
+            diff = paired_difference(own, others, stream(seed, "bootstrap swap", target, kind))
+            row[f"own {kind}"] = own.mean()
+            row[f"others mean {kind}"] = others.mean()
+            row[f"own minus others {kind}"] = diff["mean_pp"]
+            row[f"own minus others {kind} ci"] = [round(x, 2) for x in diff["ci95_pp"]]
+            row[f"own rank {kind} (1 = best of {len(test_keys)})"] = int(
+                1 + sum(v > means[target] for src, v in means.items() if src != target))
+            row[f"best source {kind}"] = max(means, key=means.get)
+        report.append(row)
+    report = pd.DataFrame(report)
+    report.round(3).to_csv(folder / "swap_report.csv", index=False)
+    for kind in matrix:
+        pd.DataFrame(matrix[kind]).T.round(2).to_csv(folder / f"swap_matrix_{kind}.csv")  # rows: target, cols: source
+    summary = {
+        "N": n, "fine_tuning": {"lr": lr, "passes": passes},
+        **{f"mean own minus others {k} (pp)": round(float(report[f"own minus others {k}"].mean()), 3)
+           for k in ("alone", "ft")},
+        **{f"targets where own beats others mean {k}": int((report[f"own minus others {k}"] > 0).sum())
+           for k in ("alone", "ft")},
+        **{f"targets where own is best {k}": int((report[f"best source {k}"] == report["target"]).sum())
+           for k in ("alone", "ft")},
+        "near mean own minus others ft (pp)": round(float(report[report["type"] == "near"]["own minus others ft"].mean()), 3),
+        "far mean own minus others ft (pp)": round(float(report[report["type"] == "far"]["own minus others ft"].mean()), 3),
+    }
+    save_json(folder / "swap_summary.json", summary)
+    with pd.option_context("display.max_columns", None, "display.width", 250):
+        print("\nSwap test (accuracy %, target fine-tuning data and test episodes fixed):")
+        print(report.drop(columns=[c for c in report.columns if c.endswith(" ci")]).round(2).to_string(index=False))
+        print("\nRows = target, columns = embedding source, with fine-tuning:")
+        print(pd.DataFrame(matrix["ft"]).T.round(1).to_string())
+    print("\nSwap summary:", json.dumps(summary, indent=2))
+    log("Saved to", folder)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, type=Path)
@@ -86,6 +167,8 @@ def main():
     parser.add_argument("--val-context", type=int, default=10, help="Support episodes per val dataset embedding")
     parser.add_argument("--val-episodes", type=int, default=50, help="Per val dataset per check")
     parser.add_argument("--test-episodes", type=int, default=200)
+    parser.add_argument("--swap-test", action="store_true", help="Run the embedding swap test on the trained model")
+    parser.add_argument("--swap-n", type=int, default=10, help="Support episodes N in the swap test")
     args = parser.parse_args()
     contexts = [int(x) for x in args.context.split(",")]
 
@@ -97,7 +180,7 @@ def main():
     train_keys, val_keys, test_keys = split["train"], split["val"], split["test"]
     out = study / (f"learned_init_{args.conditioning}_r{args.rank}" + (f"_{args.tag}" if args.tag else ""))
     out.mkdir(exist_ok=True)
-    run_settings = {k: v for k, v in vars(args).items() if k not in ("config", "data", "study", "tag", "weight_decay")}
+    run_settings = {k: v for k, v in vars(args).items() if k not in ("config", "data", "study", "tag", "weight_decay", "swap_test", "swap_n")}
     if args.weight_decay:
         run_settings["weight_decay"] = args.weight_decay
     save_json(out / "settings.json", run_settings, match=True)
@@ -183,6 +266,8 @@ def main():
 
     # ---------------- training ----------------
     model_path, progress = out / "model.pt", out / "model_progress.pt"
+    if args.swap_test and not model_path.is_file():
+        raise FileNotFoundError(f"The swap test needs a trained model: {model_path}")
     if model_path.is_file():
         saved = load(model_path)
         best_state, best, best_step = saved["model"], saved["val_gain_pp"], saved["best_step"]
@@ -267,6 +352,10 @@ def main():
             for episode in episodes:
                 protonet_step(tune_net, optimizer, [episode], cfg_one)
         return {k: v.detach().clone() for k, v in tune_net.state_dict().items()}
+
+    if args.swap_test:
+        swap(args, out, study, test_keys, split, ft, root, support, dataset_input, adapted, finetune, accuracy, seed)
+        return
 
     test_csv = out / "test_episodes.csv"
     if test_csv.is_file():
