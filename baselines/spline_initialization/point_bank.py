@@ -11,7 +11,8 @@ Phase "bank" (resumable, shards of --shard points), for every point:
      (--folds), so points of different folds share no class.
   2. The classes are split: about 2/3 to fine-tune on, 1/3 kept as new classes for evaluation.
   3. Embedding: the root's mean feature over the fine-tuning classes' images.
-  4. Root gradient: the descent direction of the root on the point (mean over --grad-episodes).
+  4. Root gradient: the descent direction of the root on the point (mean over --grad-episodes), and the
+     Adam-scaled version -mean(g) / (sqrt(mean(g^2)) + eps): the sign and consistency of the gradient.
   5. Mini-specialist: the root fine-tuned on the point (--ft-steps, Adam --ft-lr), all weights.
      Its change from the root (delta) is the target direction.
   6. Gain: mini-specialist vs root on the point's kept classes (paired episodes): does the direction
@@ -114,11 +115,13 @@ def build(args, out, cfg, album, pool, root, device, mode):
             Z = np.stack([net(tensor([album.images[k][album.indices[k][c]]])).mean(0).double().cpu().numpy()
                           for k, c in pool])
         np.savez(emb_file, z=Z, classes=np.array([f"{k}/{c}" for k, c in pool]))
-    Zn = Z - Z.mean(0)
-    Zn /= np.linalg.norm(Zn, axis=1, keepdims=True)
     order = stream(args.seed, "point folds").permutation(len(pool))
     fold_of = np.empty(len(pool), int)
     fold_of[order] = np.arange(len(pool)) % args.folds
+    Zn = Z.copy()
+    for f in range(args.folds):  # centered within each class fold, so no fold depends on another's classes
+        Zn[fold_of == f] -= Z[fold_of == f].mean(0)
+    Zn /= np.linalg.norm(Zn, axis=1, keepdims=True)
     lo, hi = (int(x) for x in args.classes.split(","))
 
     def sample(i):
@@ -168,12 +171,19 @@ def build(args, out, cfg, album, pool, root, device, mode):
             # Root gradient on the point (descent direction)
             tune.load_state_dict(root)
             tune.train()
-            tune.zero_grad(set_to_none=True)
             rng = stream(args.seed, "point grad", i)
+            first = {n: torch.zeros_like(p) for n, p in tune.named_parameters()}
+            second = {n: torch.zeros_like(p) for n, p in tune.named_parameters()}
             for _ in range(args.grad_episodes):
-                (loss_of(tune, *episode(ft_classes, rng)) / args.grad_episodes).backward()
-            grad = {n: -p.grad.detach().clone() for n, p in tune.named_parameters()}
+                tune.zero_grad(set_to_none=True)
+                loss_of(tune, *episode(ft_classes, rng)).backward()
+                for n, p in tune.named_parameters():
+                    first[n] += p.grad / args.grad_episodes
+                    second[n] += p.grad.square() / args.grad_episodes
             tune.zero_grad(set_to_none=True)
+            grad = {n: -first[n] for n in first}  # mean descent direction
+            adam = {n: -first[n] / (second[n].sqrt() + 1e-8) for n in first}  # sign and consistency, like Adam
+            del first, second
 
             # Mini-specialist
             optimizer = torch.optim.Adam(tune.parameters(), lr=args.ft_lr)
@@ -204,7 +214,8 @@ def build(args, out, cfg, album, pool, root, device, mode):
                 "grad_size": float(torch.sqrt(sum(g.square().sum() for g in grad.values()))),
                 "delta_norm": torch.cat([delta[n].flatten() for n in norm_names]).cpu().numpy(),
                 "grad_norm": torch.cat([grad[n].flatten() for n in norm_names]).cpu().numpy(),
-                "delta_sketch": sketch(delta), "grad_sketch": sketch(grad)})
+                "adam_norm": torch.cat([adam[n].flatten() for n in norm_names]).cpu().numpy(),
+                "delta_sketch": sketch(delta), "grad_sketch": sketch(grad), "adam_sketch": sketch(adam)})
             meta.append({"point": i, "fold": fold, "ft_classes": [f"{pool[c][0]}/{pool[c][1]}" for c in ft_classes],
                          "eval_classes": [f"{pool[c][0]}/{pool[c][1]}" for c in eval_classes]})
         tmp = out / f"points_{k:04d}.tmp.npz"
@@ -355,8 +366,14 @@ def check(args, out):
         "root gradient, all weights": unit(gs.reshape(P, -1)),
     }
     metas = [m for p in shards for m in json.loads(p.with_suffix(".json").read_text())]
+    has_adam = "adam_sketch" in data[0].files
+    if has_adam:
+        targets["Adam gradient, norm layers"] = unit(cat("adam_norm").astype(np.float64))
+        targets["Adam gradient, all weights"] = unit(cat("adam_sketch").astype(np.float64).reshape(P, -1))
     inputs = {"embedding": E, "root gradient": unit(gs.reshape(P, -1)),
               "dataset mix": mixes(metas)}  # baseline: only which source datasets the classes come from
+    if has_adam:
+        inputs["Adam gradient"] = targets["Adam gradient, all weights"]
     folds = sorted(set(fold.tolist()))
     lambdas = [1e-3, 1e-2, 1e-1, 1.0, 10.0]
 
@@ -387,11 +404,14 @@ def check(args, out):
                               "share_gain_above_0": round(float((gain > 0).mean()), 3),
                               "share_gain_at_least_3": round(float((gain >= 3).mean()), 3)},
               "own_gradient_vs_specialist": {}, "prediction": []}
-    for part in ("norm layers", "all weights"):
-        Yd, Yg = targets[f"specialist, {part}"][good], targets[f"root gradient, {part}"][good]
-        report["own_gradient_vs_specialist"][part] = {
-            "cos": round(mean_cos(Yg, Yd), 3),
-            "cos_specific": round(mean_cos(Yg - Yg.mean(0), Yd - Yd.mean(0)), 3)}
+    for kind in ("root gradient", "Adam gradient"):
+        for part in ("norm layers", "all weights"):
+            if f"{kind}, {part}" not in targets:
+                continue
+            Yd, Yg = targets[f"specialist, {part}"][good], targets[f"{kind}, {part}"][good]
+            report["own_gradient_vs_specialist"][f"{kind}, {part}"] = {
+                "cos": round(mean_cos(Yg, Yd), 3),
+                "cos_specific": round(mean_cos(Yg - Yg.mean(0), Yd - Yd.mean(0)), 3)}
 
     # 2. Can held-out points' directions be predicted? Learned from kept (good) points of the other folds;
     #    scored on all held-out points and on the held-out points that pass the gain filter.
@@ -403,7 +423,7 @@ def check(args, out):
             outer_fit = prepare(X, tr, te)
             inner_fit = prepare(X, tr & (fold != inner), (fold == inner) & good)
             for tname, Y in targets.items():
-                if tname.startswith("root gradient") and iname == "root gradient":
+                if "gradient" in tname and "gradient" in iname:
                     continue
                 inner_preds = krr(inner_fit, Y, lambdas)
                 best = max(lambdas, key=lambda lam: mean_cos(inner_preds[lam], Y[inner_fit["b"]]))
@@ -418,6 +438,9 @@ def check(args, out):
                     scores = {m: mean_cos(v[mask], actual[mask]) for m, v in pred.items()}
                     scores.update({f"{m}_specific": mean_cos(pred[m][mask] - mu, actual[mask] - mu)
                                    for m in ("knn", "krr")})
+                    base_err = np.square(pred["mean"][mask] - actual[mask]).sum(1).mean()
+                    scores.update({f"{m}_error_reduction": 1 - np.square(pred[m][mask] - actual[mask]).sum(1).mean()
+                                   / base_err for m in ("knn", "krr")})
                     acc = sums.setdefault((subset, tname, iname), {m: 0.0 for m in scores} | {"n": 0})
                     for m, v in scores.items():
                         acc[m] += v * mask.sum()
@@ -440,19 +463,22 @@ def check(args, out):
               f"{report['points_kept']} of {P}")
     print("Own root gradient vs own specialist delta (cosine; specific = after removing the mean directions):")
     for part, v in report["own_gradient_vs_specialist"].items():
-        print(f"  {part:12s} cos {v['cos']:+.3f}   specific {v['cos_specific']:+.3f}")
+        print(f"  {part:28s} cos {v['cos']:+.3f}   specific {v['cos_specific']:+.3f}")
     for subset in ("all", "kept"):
         rows = [r for r in report["prediction"] if r["held_out"] == subset]
         if not rows or (subset == "kept" and args.min_gain is None):
             continue
         label = "all held-out points" if subset == "all" else f"held-out points with gain >= {args.min_gain:g} pp"
         print(f"\nPredicting directions of {label} (cosine with the actual direction; leave one class fold out):")
-        print(f"{'target':28s} {'input':14s} {'mean':>7s} {'knn':>7s} {'krr':>7s} {'knn spec':>9s} {'krr spec':>9s}")
+        print(f"{'target':28s} {'input':14s} {'mean':>7s} {'knn':>7s} {'krr':>7s} {'knn spec':>9s} {'krr spec':>9s} "
+              f"{'knn err-':>9s} {'krr err-':>9s}")
         for r in rows:
             print(f"{r['target']:28s} {r['input']:14s} {r['mean']:+7.3f} {r['knn']:+7.3f} {r['krr']:+7.3f} "
-                  f"{r['knn_specific']:+9.3f} {r['krr_specific']:+9.3f}")
+                  f"{r['knn_specific']:+9.3f} {r['krr_specific']:+9.3f} "
+                  f"{r['knn_error_reduction']:+9.1%} {r['krr_error_reduction']:+9.1%}")
     print("\nmean = the general move only; knn/krr = predicted from the input; spec = only the part beyond the "
-          "general move (0 = the input tells nothing specific).")
+          "general move (0 = the input tells nothing specific); err- = squared error reduction vs the mean "
+          "(> 0 = better than the general move).")
     log("Saved to", out)
 
 
@@ -490,8 +516,9 @@ def main():
         args.seed = settings["seed"]
     out = study / ("point_bank" + (f"_{args.tag}" if args.tag else ""))
     out.mkdir(exist_ok=True)
-    save_json(out / "settings.json", {k: getattr(args, k) for k in (
-        "seed", "classes", "sampling", "pool", "folds", "sketch_dim", "eval_episodes")}, match=True)
+    save_json(out / "settings.json", {**{k: getattr(args, k) for k in (
+        "seed", "classes", "sampling", "pool", "folds", "sketch_dim", "eval_episodes")},
+        "centering": "fold"}, match=True)
     if args.phase == "pilot":
         save_json(out / "settings_pilot.json", {k: getattr(args, k) for k in ("ft_lr", "pilot_points", "pilot_steps")},
                   match=True)
