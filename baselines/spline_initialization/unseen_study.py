@@ -26,6 +26,9 @@ Second phase (starting points for fine-tuning): the same plain fine-tuning, but 
   mix         root + d * (start_alpha * gradient + (1 - start_alpha) * shared)
 Start step d, learning rate and passes are chosen per N and per start on the val datasets, then
 applied unchanged to the test datasets. This asks whether the built point is a better start than the root.
+--starts-tag <name> runs this phase with another grid (e.g. larger steps d, gentler fine-tuning) into files
+named *_start_ft_<name>.*, leaving the earlier results (and selected_start_ft.json, which learned_init.py
+reads for root+ft) untouched.
 
 Third phase (embedding formula): the new dataset's starting point is computed from its embedding alone,
   theta_new = root + d * unit( sum_j w_j(e_new) * (specialist_j - root) ),
@@ -182,6 +185,8 @@ def main():
     parser.add_argument("--start-alpha", type=float, default=0.6, help="Gradient weight of the mix start")
     parser.add_argument("--start-ft-lrs", default="1e-4,3e-5", help="Fine-tuning learning rates (all starts)")
     parser.add_argument("--start-ft-passes", default="5,10", help="Fine-tuning passes (all starts)")
+    parser.add_argument("--starts-tag", default="",
+                        help="Name for a new starts-phase setting (other grid); its files get _<tag>, earlier ones stay")
     parser.add_argument("--formula-weights", default="0.02,0.05,0.1,0.3,knn3,uniform",
                         help="Softmax temperatures tau, plus knn3 and uniform")
     parser.add_argument("--formula-steps", default="2,5,8,12", help="Step sizes of the formula start")
@@ -222,7 +227,7 @@ def main():
                 if k not in ("config", "data", "output", "neutral_embeddings", "updates", "every", "patience",
                              "start_steps", "start_alpha", "start_ft_lrs", "start_ft_passes", "formula_weights",
                              "formula_steps", "formula_min_val_gain", "formula_embed_episodes", "phases",
-                             "start_kinds", "specialists", "train_set")}
+                             "start_kinds", "specialists", "train_set", "starts_tag")}
     if fixed_train is not None:
         settings["train_set"] = sorted(fixed_train)
     settings.update({k: cfg[k] for k in ("query", "outer_lr", "episodes_per_update")})
@@ -482,12 +487,13 @@ def main():
             return built
 
         # Saved results are reused only if this phase's settings are unchanged.
-        save_json(out / "settings_phase2.json", {"Ns": Ns, "start_steps": start_steps, "start_alpha": args.start_alpha,
+        st = f"_{args.starts_tag}" if args.starts_tag else ""
+        save_json(out / f"settings_phase2{st}.json", {"Ns": Ns, "start_steps": start_steps, "start_alpha": args.start_alpha,
                                                  "start_ft_lrs": start_lrs, "start_ft_passes": start_passes,
                                                  "tune_episodes": args.tune_episodes, "test_episodes": args.test_episodes,
                                                  **({"start_kinds": kinds} if kinds != ["root", "gradient", "mix"] else {})},
                   match=True)
-        sgrid_csv = out / "val_grid_start_ft.csv"
+        sgrid_csv = out / f"val_grid_start_ft{st}.csv"
         if sgrid_csv.is_file():
             sgrid = pd.read_csv(sgrid_csv)
             log("Start + fine-tune grid: loaded")
@@ -517,10 +523,10 @@ def main():
                 d, lr, p = part.idxmax()
                 chosen[f"{start}+ft N={n}"] = {"start": start, "N": n, "step": float(d), "lr": float(lr),
                                                 "passes": int(p), "val_gain_pp": float(part.max())}
-        save_json(out / "selected_start_ft.json", chosen)
+        save_json(out / f"selected_start_ft{st}.json", chosen)
         log("Selected on validation (start + fine-tune):", json.dumps(chosen))
 
-        stest_csv = out / "test_episodes_start_ft.csv"
+        stest_csv = out / f"test_episodes_start_ft{st}.csv"
         if stest_csv.is_file():
             stest = pd.read_csv(stest_csv)
             log("Start + fine-tune test: loaded")
@@ -563,7 +569,7 @@ def main():
                     row[f"{start}+ft minus root+ft N={n} ci"] = [round(x, 2) for x in diff["ci95_pp"]]
             sreport.append(row)
         sreport = pd.DataFrame(sreport)
-        sreport.round(3).to_csv(out / "report_test_start_ft.csv", index=False)
+        sreport.round(3).to_csv(out / f"report_test_start_ft{st}.csv", index=False)
         sgains = [f"{a} gain" for a in s_arms]
         deltas = [f"{s}+ft minus root+ft N={n}" for n in Ns for s in kinds if s != "root"]
         ssummary = {
@@ -574,7 +580,7 @@ def main():
             "near_start_minus_root_start_pp": sreport[sreport["type"] == "near"][deltas].mean().round(3).to_dict(),
             "far_start_minus_root_start_pp": sreport[sreport["type"] == "far"][deltas].mean().round(3).to_dict(),
         }
-        save_json(out / "summary_start_ft.json", ssummary)
+        save_json(out / f"summary_start_ft{st}.json", ssummary)
         with pd.option_context("display.max_columns", None, "display.width", 250):
             print("\nStart + fine-tune, gain over root (pp):")
             print(sreport[["dataset", "type", "train_classes", *sgains]].sort_values("dataset").round(2).to_string(index=False))
