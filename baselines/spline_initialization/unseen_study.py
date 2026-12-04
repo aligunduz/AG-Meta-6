@@ -24,6 +24,10 @@ Second phase (starting points for fine-tuning): the same plain fine-tuning, but 
   root        the root itself (root + finetune)
   gradient    root + d * gradient direction
   mix         root + d * (start_alpha * gradient + (1 - start_alpha) * shared)
+  specgrad    root + d * unit(sum of the top --spec-top good source specialists' directions, weighted by their
+              cosine with the new dataset's Adam-scaled descent direction); "good" = own-val gain over the root
+              >= --spec-min-gain. The gradient only chooses among directions that worked for other datasets.
+  specrandom  control: the same number of good specialists, chosen at random, equal weights
 Start step d, learning rate and passes are chosen per N and per start on the val datasets, then
 applied unchanged to the test datasets. This asks whether the built point is a better start than the root.
 --starts-tag <name> runs this phase with another grid (e.g. larger steps d, gentler fine-tuning) into files
@@ -183,6 +187,10 @@ def main():
                         help="test = only the reference specialists of the test datasets (no source specialists)")
     parser.add_argument("--start-steps", default="2,5,8", help="Step sizes of the built starting points")
     parser.add_argument("--start-alpha", type=float, default=0.6, help="Gradient weight of the mix start")
+    parser.add_argument("--spec-min-gain", type=float, default=2.0,
+                        help="specgrad/specrandom: use only source specialists whose own-val gain over the root is >= this (pp)")
+    parser.add_argument("--spec-top", type=int, default=3,
+                        help="specgrad: the top-k good specialists by cosine with the new dataset's descent direction")
     parser.add_argument("--start-ft-lrs", default="1e-4,3e-5", help="Fine-tuning learning rates (all starts)")
     parser.add_argument("--start-ft-passes", default="5,10", help="Fine-tuning passes (all starts)")
     parser.add_argument("--starts-tag", default="",
@@ -200,11 +208,12 @@ def main():
     Ns, alphas, steps = floats(args.support_episodes, int), floats(args.alphas), floats(args.steps)
     phases = args.phases.split(",")
     kinds = args.start_kinds.split(",")
-    if "root" not in kinds or not set(kinds) <= {"root", "gradient", "mix"}:
-        raise ValueError("--start-kinds must include root and use only root, gradient, mix")
+    if "root" not in kinds or not set(kinds) <= {"root", "gradient", "mix", "specgrad", "specrandom"}:
+        raise ValueError("--start-kinds must include root and use only root, gradient, mix, specgrad, specrandom")
     if "formula" in phases and "starts" not in phases:
         raise ValueError("The formula phase needs the starts phase (the root's fine-tuning settings)")
-    needs_source = "onestep" in phases or "formula" in phases or ("starts" in phases and "mix" in kinds)
+    needs_source = "onestep" in phases or "formula" in phases or (
+        "starts" in phases and bool({"mix", "specgrad", "specrandom"} & set(kinds)))
     if needs_source and args.specialists == "test":
         raise ValueError("These phases need the source specialists; use --specialists all")
     ft_lrs, ft_passes = floats(args.ft_lrs), floats(args.ft_passes, int)
@@ -227,7 +236,7 @@ def main():
                 if k not in ("config", "data", "output", "neutral_embeddings", "updates", "every", "patience",
                              "start_steps", "start_alpha", "start_ft_lrs", "start_ft_passes", "formula_weights",
                              "formula_steps", "formula_min_val_gain", "formula_embed_episodes", "phases",
-                             "start_kinds", "specialists", "train_set", "starts_tag")}
+                             "start_kinds", "specialists", "train_set", "starts_tag", "spec_min_gain", "spec_top")}
     if fixed_train is not None:
         settings["train_set"] = sorted(fixed_train)
     settings.update({k: cfg[k] for k in ("query", "outer_lr", "episodes_per_update")})
@@ -473,17 +482,50 @@ def main():
         start_steps = floats(args.start_steps)
         start_lrs, start_passes = floats(args.start_ft_lrs), floats(args.start_ft_passes, int)
 
-        def starts(episodes):
+        spec_kinds = [k for k in kinds if k in ("specgrad", "specrandom")]
+        if spec_kinds:
+            # good source specialists only: those that beat the root on their own val classes
+            good = [k for k in train_keys if val_gain[k] >= args.spec_min_gain]
+            if not good:
+                raise RuntimeError(f"No source specialist has an own-val gain >= {args.spec_min_gain}; "
+                                   f"gains: { {k: round(v, 2) for k, v in val_gain.items() if k in train_keys} }")
+            spec_dir = {k: unit({n: bank[k][n] - root[n] for n in names}) for k in good}
+            log("Good source specialists (own-val gain over the root, pp):", {k: round(val_gain[k], 2) for k in good})
+        spec_choices = {}
+
+        def dot(a, b):
+            return sum((a[n] * b[n]).sum() for n in names).item()
+
+        def starts(episodes, key=None):
             built = {("root", 0.0): root}
             if kinds == ["root"]:
                 return built
             g = gradient(episodes)
             m = unit({k: args.start_alpha * g[k] + (1 - args.start_alpha) * shared[k] for k in names}) if "mix" in kinds else None
+            combos = {}
+            if "specgrad" in kinds:
+                # cosine between the new dataset's (Adam-scaled) descent direction and each good specialist's direction
+                cos = {k: dot(g, spec_dir[k]) for k in good}
+                top = sorted(good, key=lambda k: -cos[k])[:args.spec_top]
+                w = {k: max(cos[k], 0.0) for k in top}
+                if sum(w.values()) == 0:
+                    w = {top[0]: 1.0}
+                combos["specgrad"] = unit({n: sum(w[k] * spec_dir[k][n] for k in w) for n in names})
+                spec_choices[f"{key} N={len(episodes)}"] = {"cosines": {k: round(cos[k], 4) for k in good},
+                                                            "used": {k: round(w[k], 4) for k in w}}
+            if "specrandom" in kinds:  # control: the same number of good specialists, chosen at random
+                pick = stream(args.seed, "specrandom", key, len(episodes)).choice(
+                    len(good), min(args.spec_top, len(good)), replace=False)
+                chosen_random = [good[i] for i in sorted(pick.tolist())]
+                combos["specrandom"] = unit({n: sum(spec_dir[k][n] for k in chosen_random) for n in names})
+                spec_choices.setdefault(f"{key} N={len(episodes)}", {})["random"] = chosen_random
             for d in start_steps:
                 if "gradient" in kinds:
                     built[("gradient", d)] = step_from_root(g, d)
                 if "mix" in kinds:
                     built[("mix", d)] = step_from_root(m, d)
+                for kind, u in combos.items():
+                    built[(kind, d)] = step_from_root(u, d)
             return built
 
         # Saved results are reused only if this phase's settings are unchanged.
@@ -491,7 +533,9 @@ def main():
         save_json(out / f"settings_phase2{st}.json", {"Ns": Ns, "start_steps": start_steps, "start_alpha": args.start_alpha,
                                                  "start_ft_lrs": start_lrs, "start_ft_passes": start_passes,
                                                  "tune_episodes": args.tune_episodes, "test_episodes": args.test_episodes,
-                                                 **({"start_kinds": kinds} if kinds != ["root", "gradient", "mix"] else {})},
+                                                 **({"start_kinds": kinds} if kinds != ["root", "gradient", "mix"] else {}),
+                                                 **({"spec_min_gain": args.spec_min_gain, "spec_top": args.spec_top}
+                                                    if spec_kinds else {})},
                   match=True)
         sgrid_csv = out / f"val_grid_start_ft{st}.csv"
         if sgrid_csv.is_file():
@@ -503,7 +547,7 @@ def main():
                 episodes = support(key, max(Ns))
                 for n in Ns:
                     arms, meta = {"root": root}, {}
-                    for (start, d), state in starts(episodes[:n]).items():
+                    for (start, d), state in starts(episodes[:n], key).items():
                         for lr in start_lrs:
                             for p in start_passes:
                                 name = f"{start} d={d} + ft lr={lr} passes={p}"
@@ -536,7 +580,7 @@ def main():
                 episodes = support(key, max(Ns))
                 arms = {"root": root, "own": bank[key]}
                 for n in Ns:
-                    built = starts(episodes[:n])
+                    built = starts(episodes[:n], key)
                     base = chosen[f"root+ft N={n}"]
                     for name, c in chosen.items():
                         if c["N"] == n:
@@ -552,6 +596,8 @@ def main():
             stest = pd.DataFrame(rows)
             stest.to_csv(stest_csv, index=False)
 
+        if spec_choices:
+            save_json(out / f"spec_choices_start_ft{st}.json", spec_choices)
         s_arms = [c[:-4] for c in stest.columns if c.endswith("_acc") and c != "root_acc"]
         sreport = []
         for key in test_keys:
