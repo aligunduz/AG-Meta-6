@@ -20,7 +20,8 @@ Early stopping on the 6 val datasets (e from their support episodes, accuracy on
 Test on the 8 test datasets with the same support episodes (N = 5, 10, 50) and the same 200 test
 episodes as unseen_study.py: root, learned start, and both + fine-tuning with the root's settings
 chosen in unseen_study (selected_start_ft.json, if present).
-Results go to <study>/learned_init_<conditioning>_r<rank>/.
+Results go to <study>/learned_init_<conditioning>_r<rank>[_<tag>]/. The summary also reports the best
+validation gain, the value to compare training settings by (never the test).
 """
 import argparse
 import json
@@ -72,6 +73,8 @@ def main():
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--hidden", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=0.0, help="AdamW weight decay; 0 = plain Adam")
+    parser.add_argument("--tag", default="", help="Folder suffix, to keep runs with other training settings apart")
     parser.add_argument("--updates", type=int, default=20000)
     parser.add_argument("--episodes-per-update", type=int, default=4)
     parser.add_argument("--validate-every", type=int, default=500)
@@ -92,10 +95,12 @@ def main():
     classes = json.loads((study / "class_split.json").read_text())
     seed, Ns = settings["seed"], [int(x) for x in settings["support_episodes"].split(",")]
     train_keys, val_keys, test_keys = split["train"], split["val"], split["test"]
-    out = study / f"learned_init_{args.conditioning}_r{args.rank}"
+    out = study / (f"learned_init_{args.conditioning}_r{args.rank}" + (f"_{args.tag}" if args.tag else ""))
     out.mkdir(exist_ok=True)
-    save_json(out / "settings.json", {k: v for k, v in vars(args).items() if k not in ("config", "data", "study")},
-              match=True)
+    run_settings = {k: v for k, v in vars(args).items() if k not in ("config", "data", "study", "tag", "weight_decay")}
+    if args.weight_decay:
+        run_settings["weight_decay"] = args.weight_decay
+    save_json(out / "settings.json", run_settings, match=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     cfg = json.loads(args.config.read_text())
@@ -179,10 +184,12 @@ def main():
     # ---------------- training ----------------
     model_path, progress = out / "model.pt", out / "model_progress.pt"
     if model_path.is_file():
-        best_state = load(model_path)["model"]
-        log("Learned model: loaded")
+        saved = load(model_path)
+        best_state, best, best_step = saved["model"], saved["val_gain_pp"], saved["best_step"]
+        log(f"Learned model: loaded (best val gain {best:+.2f} pp at step {best_step})")
     else:
-        optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+        optimizer = (torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+                     if args.weight_decay else torch.optim.Adam(model.parameters(), lr=args.lr))
         start, best, best_step, waited, history = 0, validate(), 0, 0, []
         best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
         if progress.is_file():
@@ -301,7 +308,8 @@ def main():
     report.round(3).to_csv(out / "report_test.csv", index=False)
     gains = [f"{a} gain" for a in arms]
     deltas = [f"{a} minus {b}" for a, b in pairs]
-    summary = {"conditioning": args.conditioning, "rank": args.rank,
+    summary = {"conditioning": args.conditioning, "rank": args.rank, "tag": args.tag,
+               "best_val_gain_pp": round(float(best), 3), "best_step": int(best_step),
                "mean_gain_pp": report[gains].mean().round(3).to_dict(),
                "mean_difference_pp": report[deltas].mean().round(3).to_dict(),
                "near_mean_gain_pp": report[report["type"] == "near"][gains].mean().round(3).to_dict(),
