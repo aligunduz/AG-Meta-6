@@ -39,6 +39,15 @@ formula + fine-tuning with that tau. Test: formula alone and formula + fine-tuni
 Settings (alpha, d, fine-tuning learning rate and passes) are chosen per N on the val datasets
 by mean gain over the root, then applied unchanged to the test datasets.
 
+Fixed training sets (--train-set; default random = the seeded split above). The 16 training datasets are
+fixed, chosen on the neutral embeddings and the train-class counts to be large and far from each other:
+  balanced      601 train classes, all 10 domains, mean distance to the closest other training dataset 0.58
+  most_classes  657 train classes (the 16 largest datasets), 8 domains, 0.38
+  or a comma-separated list of datasets.
+The other datasets are split into val and test by --split-seed, stratified by type (near / middle / far
+from the training datasets), so test gets its share (8 of the rest) of each type. The size rules above
+do not apply. Results go to .../protonet_seed<seed>_split<split_seed>_<train_set>_<shot>shot/.
+
 The run is resumable. Results go to <output>/unseen_study/protonet_seed<seed>_split<split_seed>_<shot>shot/.
 """
 import argparse
@@ -89,6 +98,47 @@ def make_split(keys, means, train_classes, seed, n_test=8, n_val=6, near=0.34, f
     raise RuntimeError("No split meets the rules; relax them")
 
 
+TRAIN_SETS = {
+    "balanced": ["APL", "BCT", "BRD", "CRS", "DOG", "FLW", "INS", "INS_2", "MD_6", "MED_LF", "PLK", "PLT_NET",
+                 "PLT_VIL", "RESISC", "SPT", "TEX_ALOT"],
+    "most_classes": ["AWA", "BRD", "CRS", "DOG", "FLW", "INS", "INS_2", "MD_5_BIS", "MD_6", "MD_MIX", "PLK",
+                     "RSICB", "SPT", "TEX", "TEX_ALOT", "TEX_DTD"],
+}
+
+
+def fixed_split(keys, means, train, name, seed, n_test=8, near=0.34, far=0.45):
+    """Fixed training datasets; the rest is split into val and test by seed, stratified by type."""
+    unknown = sorted(set(train) - set(keys))
+    if unknown or len(set(train)) != len(train):
+        raise ValueError(f"Bad training list (unknown or repeated datasets): {unknown or train}")
+    E = means - means.mean(0)
+    E = E / np.linalg.norm(E, axis=1, keepdims=True)
+    D = 1 - E @ E.T
+    idx = {k: i for i, k in enumerate(keys)}
+    rest = [k for k in keys if k not in train]
+    if len(rest) <= n_test:
+        raise ValueError("Too few datasets left for val and test")
+    dist = {k: min(D[idx[k], idx[t]] for t in train) for k in rest}
+    kind = {k: "near" if dist[k] < near else "far" if dist[k] >= far else "middle" for k in rest}
+    groups = {t: sorted(k for k in rest if kind[k] == t) for t in ("near", "middle", "far")}
+    share = {t: n_test * len(g) / len(rest) for t, g in groups.items()}
+    count = {t: int(np.floor(s)) for t, s in share.items()}
+    for t in sorted(groups, key=lambda t: share[t] - count[t], reverse=True)[:n_test - sum(count.values())]:
+        count[t] += 1  # largest remainder, so the counts add up to n_test
+    if count["near"] == 0 or count["far"] == 0:
+        raise ValueError(f"Test would have no near or no far dataset: {count}")
+    rng = np.random.default_rng(seed)
+    test = [str(k) for t in ("near", "middle", "far") for k in rng.permutation(groups[t])[:count[t]]]
+    val = [k for k in rest if k not in test]
+    nearest = {k: min(train, key=lambda t: D[idx[k], idx[t]]) for k in rest}
+    return {"seed": seed, "attempts": 1, "rules": {"near": near, "far": far, "train_set": name,
+                                                   "stratified_test_counts": count},
+            "train": sorted(train), "val": sorted(val), "test": sorted(test),
+            "distance_to_train": {k: round(float(dist[k]), 4) for k in sorted(rest)},
+            "nearest_train": {k: nearest[k] for k in sorted(rest)},
+            "type": {k: kind[k] for k in sorted(rest)}}
+
+
 def floats(arg, kind=float):
     return [kind(x) for x in arg.split(",")]
 
@@ -103,6 +153,8 @@ def main():
     parser.add_argument("--shot", type=int, choices=[1, 5], default=5)
     parser.add_argument("--seed", type=int, default=93, help="Init, class split and episodes")
     parser.add_argument("--split-seed", type=int, default=93, help="Dataset-level split")
+    parser.add_argument("--train-set", default="random",
+                        help="random (seeded split with rules), balanced, most_classes, or a comma-separated list")
     parser.add_argument("--test-fraction", type=float, default=0.3)
     parser.add_argument("--val-fraction", type=float, default=0.1)
     parser.add_argument("--root-updates", type=int, default=15000)
@@ -155,13 +207,24 @@ def main():
     cfg = json.loads(args.config.read_text())
     cfg["shot"] = args.shot
     keys = sorted(k for group in cfg["domains"].values() for k in group)
-    out = args.output / "unseen_study" / f"protonet_seed{args.seed}_split{args.split_seed}_{args.shot}shot"
+    if args.train_set == "random":
+        set_name, fixed_train = "", None
+    elif args.train_set in TRAIN_SETS:
+        set_name, fixed_train = args.train_set, TRAIN_SETS[args.train_set]
+    elif "," in args.train_set:
+        set_name, fixed_train = "custom", [k.strip() for k in args.train_set.split(",")]
+    else:
+        raise ValueError(f"Unknown --train-set {args.train_set!r}")
+    out = args.output / "unseen_study" / (f"protonet_seed{args.seed}_split{args.split_seed}"
+                                          + (f"_{set_name}" if set_name else "") + f"_{args.shot}shot")
     (out / "specialists").mkdir(parents=True, exist_ok=True)
     settings = {k: v for k, v in vars(args).items()
                 if k not in ("config", "data", "output", "neutral_embeddings", "updates", "every", "patience",
                              "start_steps", "start_alpha", "start_ft_lrs", "start_ft_passes", "formula_weights",
                              "formula_steps", "formula_min_val_gain", "formula_embed_episodes", "phases",
-                             "start_kinds", "specialists")}
+                             "start_kinds", "specialists", "train_set")}
+    if fixed_train is not None:
+        settings["train_set"] = sorted(fixed_train)
     settings.update({k: cfg[k] for k in ("query", "outer_lr", "episodes_per_update")})
     save_json(out / "settings.json", settings, match=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -175,7 +238,10 @@ def main():
     if set(order) != set(keys):
         raise ValueError("The neutral embeddings must cover exactly the config's datasets")
     means = neutral["means"][[order[k] for k in keys]]
-    split = make_split(keys, means, {k: len(classes[k]["train"]) for k in keys}, args.split_seed)
+    if fixed_train is None:
+        split = make_split(keys, means, {k: len(classes[k]["train"]) for k in keys}, args.split_seed)
+    else:
+        split = fixed_split(keys, means, fixed_train, set_name, args.split_seed)
     save_json(out / "split.json", split, match=True)
     train_keys, val_keys, test_keys = split["train"], split["val"], split["test"]
     log(f"Split (seed {args.split_seed}): train {len(train_keys)}, val {val_keys}, test {test_keys}")
