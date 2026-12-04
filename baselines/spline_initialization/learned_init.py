@@ -28,6 +28,16 @@ validation gain, the value to compare training settings by (never the test).
 then fine-tuned on the TARGET's support episodes with the root's settings and evaluated on the target's
 test episodes. Only the embedding changes, so own source vs. the other sources shows whether matching
 the embedding to the dataset produces the gain. Results go to <out>/swap_test_N<n>/.
+
+Per-task ablation (standard few-shot protocol; the defaults above stay the main setting):
+--train-embedding task: during training (and early stopping), e comes from the episode's OWN support set
+  (25 images in 5-shot, 5 in 1-shot) instead of the mean of 5-50 other support sets. Folder gets "_taskemb".
+--test-protocol task (no swap test): each of the 200 test episodes is handled on its own. e from its own
+  support set -> learned start -> optional fine-tuning on those support images only -> its query images.
+  Arms: root, learned, root+ft, learned+ft. Fine-tuning uses only the support set: prototypes from the
+  support images, pseudo-queries from augmented copies (--task-ft-aug crop) or the images themselves (none).
+  Its lr and steps are chosen for root+ft on the val datasets (--task-ft-lrs, --task-ft-steps) and reused for
+  learned+ft. Works with a model trained either way. Files: *_task.csv / *_task.json in the same folder.
 """
 import argparse
 import json
@@ -145,6 +155,106 @@ def swap(args, out, study, test_keys, split, ft, root, support, dataset_input, a
     log("Saved to", folder)
 
 
+def crop(images, rng):
+    """Random resized crop of every image (50-100% of the area, aspect 3/4-4/3), resized back to full size."""
+    _, _, h, w = images.shape
+    out = []
+    for img in images:
+        area = rng.uniform(0.5, 1.0) * h * w
+        ratio = np.exp(rng.uniform(np.log(3 / 4), np.log(4 / 3)))
+        ch, cw = min(h, int(round(np.sqrt(area / ratio)))), min(w, int(round(np.sqrt(area * ratio))))
+        top, left = int(rng.integers(0, h - ch + 1)), int(rng.integers(0, w - cw + 1))
+        out.append(F.interpolate(img[None, :, top:top + ch, left:left + cw], size=(h, w), mode="bilinear",
+                                 align_corners=False)[0])
+    return torch.stack(out)
+
+
+def task_test(args, out, cfg, seed, album, device, val_keys, test_keys, root, adapted, task_input,
+              episode_accuracy, tune_net, write_report):
+    """Standard few-shot protocol: every test episode on its own, using only its own support set."""
+    lrs = [float(x) for x in args.task_ft_lrs.split(",")]
+    steps = sorted(int(x) for x in args.task_ft_steps.split(","))
+    shot = cfg["shot"]
+    save_json(out / "settings_task_test.json", {k: getattr(args, k) for k in (
+        "task_ft_lrs", "task_ft_steps", "task_ft_aug", "task_val_episodes", "test_episodes")}, match=True)
+    labels = torch.arange(5, device=device).repeat_interleave(shot)
+
+    def finetune(start, s, q, lr, checks, rng):
+        """Adam on the support images only; returns query accuracy % after each step count in checks."""
+        scores = {0: episode_accuracy(start, s, q)} if 0 in checks else {}
+        if max(checks) == 0:
+            return scores
+        tune_net.load_state_dict(start)
+        tune_net.train()
+        optimizer = torch.optim.Adam(tune_net.parameters(), lr=lr)
+        for step in range(1, max(checks) + 1):
+            optimizer.zero_grad(set_to_none=True)
+            if args.task_ft_aug == "crop":  # prototypes from the images, pseudo-queries from crops of them
+                f = tune_net(torch.cat([s, crop(s, rng)]))
+                support_f, pseudo_f = f[:len(s)], f[len(s):]
+            else:
+                support_f = pseudo_f = tune_net(s)
+            prototypes = support_f.view(5, shot, -1).mean(1)
+            F.cross_entropy(-(pseudo_f[:, None, :] - prototypes[None]).square().sum(-1), labels).backward()
+            torch.nn.utils.clip_grad_norm_(tune_net.parameters(), 10)
+            optimizer.step()
+            if step in checks:
+                scores[step] = episode_accuracy(tune_net.state_dict(), s, q)
+        return scores
+
+    # Fine-tuning lr and steps: chosen for root+ft on the val datasets' test classes, reused for learned+ft
+    grid_csv = out / "val_grid_task_ft.csv"
+    if grid_csv.is_file():
+        grid = pd.read_csv(grid_csv)
+        log("Task fine-tuning grid: loaded")
+    else:
+        rows = []
+        for key in val_keys:
+            rng = stream(seed, "task ft val", key)
+            for i in range(args.task_val_episodes):
+                s, q, _ = album.episode(key, "test", rng, device)
+                for lr in lrs:
+                    accs = finetune(root, s, q, lr, [0, *steps], stream(seed, "task ft aug val", key, i))
+                    rows += [{"dataset": key, "episode": i, "lr": lr, "steps": k, "acc": v} for k, v in accs.items()]
+            log(f"Task fine-tuning grid: {key} done")
+        grid = pd.DataFrame(rows)
+        grid.to_csv(grid_csv, index=False)
+    means = grid.groupby(["lr", "steps", "dataset"])["acc"].mean().groupby(["lr", "steps"]).mean()
+    val_root = float(means[means.index.get_level_values("steps") == 0].mean())
+    lr, n_steps = means[means.index.get_level_values("steps").isin(steps)].idxmax()
+    lr, n_steps = float(lr), int(n_steps)
+    selected = {"lr": lr, "steps": n_steps, "aug": args.task_ft_aug, "val_root_pct": round(val_root, 3),
+                "val_root+ft_pct": round(float(means[(lr, n_steps)]), 3),
+                "val_gain_pp": round(float(means[(lr, n_steps)]) - val_root, 3)}
+    save_json(out / "selected_task_ft.json", selected)
+    print("\nVal accuracy % of root+ft per task (rows: lr, columns: steps; 0 = root):")
+    print(means.unstack("steps").round(2).to_string())
+    log(f"Task fine-tuning chosen: lr {lr:g}, {n_steps} steps (val gain {selected['val_gain_pp']:+.2f} pp)")
+
+    test_csv = out / "test_episodes_task.csv"
+    if test_csv.is_file():
+        test = pd.read_csv(test_csv)
+        log("Task test: loaded")
+    else:
+        rows = []
+        for key in test_keys:
+            rng = stream(seed, "test", key)  # the same 200 test episodes as the dataset protocol
+            for i in range(args.test_episodes):
+                s, q, _ = album.episode(key, "test", rng, device)
+                with torch.no_grad():
+                    start = adapted(task_input(s))[0]  # embedding of this episode's support set only
+                rows.append({"dataset": key, "episode": i,
+                             "root_acc": episode_accuracy(root, s, q),
+                             "learned_acc": episode_accuracy(start, s, q),
+                             "root+ft_acc": finetune(root, s, q, lr, [n_steps], stream(seed, "task ft aug", key, i))[n_steps],
+                             "learned+ft_acc": finetune(start, s, q, lr, [n_steps], stream(seed, "task ft aug", key, i))[n_steps]})
+            log(f"Task test: {key} done")
+        test = pd.DataFrame(rows)
+        test.to_csv(test_csv, index=False)
+    write_report(test, [("learned+ft", "root+ft")], "_task",
+                 {"protocol": "task", "train_embedding": args.train_embedding, "shot": shot, "fine_tuning": selected})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, type=Path)
@@ -169,6 +279,15 @@ def main():
     parser.add_argument("--test-episodes", type=int, default=200)
     parser.add_argument("--swap-test", action="store_true", help="Run the embedding swap test on the trained model")
     parser.add_argument("--swap-n", type=int, default=10, help="Support episodes N in the swap test")
+    parser.add_argument("--train-embedding", choices=["dataset", "task"], default="dataset",
+                        help="dataset: mean of --context support sets (main); task: the episode's own support set")
+    parser.add_argument("--test-protocol", choices=["dataset", "task"], default="dataset",
+                        help="dataset: adapt with N support episodes (main); task: each test episode on its own")
+    parser.add_argument("--task-ft-lrs", default="1e-4,3e-5,1e-5", help="Per-task fine-tuning lrs (chosen on val)")
+    parser.add_argument("--task-ft-steps", default="10,25,50", help="Per-task fine-tuning steps (chosen on val)")
+    parser.add_argument("--task-ft-aug", choices=["crop", "none"], default="crop",
+                        help="Pseudo-queries for per-task fine-tuning: random crops of the support images, or the images")
+    parser.add_argument("--task-val-episodes", type=int, default=50, help="Val episodes per val dataset for the choice")
     args = parser.parse_args()
     contexts = [int(x) for x in args.context.split(",")]
 
@@ -178,11 +297,16 @@ def main():
     classes = json.loads((study / "class_split.json").read_text())
     seed, Ns = settings["seed"], [int(x) for x in settings["support_episodes"].split(",")]
     train_keys, val_keys, test_keys = split["train"], split["val"], split["test"]
-    out = study / (f"learned_init_{args.conditioning}_r{args.rank}" + (f"_{args.tag}" if args.tag else ""))
+    out = study / (f"learned_init_{args.conditioning}_r{args.rank}" + ("_taskemb" if args.train_embedding == "task" else "")
+                   + (f"_{args.tag}" if args.tag else ""))
     out.mkdir(exist_ok=True)
-    run_settings = {k: v for k, v in vars(args).items() if k not in ("config", "data", "study", "tag", "weight_decay", "swap_test", "swap_n")}
+    test_only = ("swap_test", "swap_n", "test_protocol", "task_ft_lrs", "task_ft_steps", "task_ft_aug", "task_val_episodes")
+    run_settings = {k: v for k, v in vars(args).items()
+                    if k not in ("config", "data", "study", "tag", "weight_decay", "train_embedding", *test_only)}
     if args.weight_decay:
         run_settings["weight_decay"] = args.weight_decay
+    if args.train_embedding != "dataset":
+        run_settings["train_embedding"] = args.train_embedding
     save_json(out / "settings.json", run_settings, match=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -235,6 +359,9 @@ def main():
     def dataset_input(key, n):
         return as_input([embedding(net, s) for s, _, _ in support(key, n)])
 
+    def task_input(s):  # one episode's own support set
+        return as_input([embedding(net, s)])
+
     model = LowRankInit(root, conv_names, args.rank, len(center), args.hidden, args.conditioning)
     log(f"Learned parameters: {sum(p.numel() for p in model.parameters()):,} "
         f"(code: {len(conv_names) * args.rank} numbers over {len(conv_names)} conv layers)")
@@ -244,13 +371,17 @@ def main():
         return {**root, **{n: root[n] + d[n] for n in conv_names}}, d
 
     @torch.no_grad()
-    def accuracy(params, key, rng_name, episodes):
+    def episode_accuracy(params, s, q):
+        logits = protonet_logits(functional_call(net, params, (torch.cat([s, q]),)), cfg)
+        return (logits.argmax(1) == targets).float().mean().item() * 100
+
+    @torch.no_grad()
+    def accuracy(params, key, rng_name, episodes):  # params: weights, or a function support set -> weights
         rng = stream(seed, rng_name, key)
         acc = []
         for _ in range(episodes):
             s, q, _ = album.episode(key, "test", rng, device)
-            logits = protonet_logits(functional_call(net, params, (torch.cat([s, q]),)), cfg)
-            acc.append((logits.argmax(1) == targets).float().mean().item() * 100)
+            acc.append(episode_accuracy(params(s) if callable(params) else params, s, q))
         return np.array(acc)
 
     val_inputs = {k: dataset_input(k, args.val_context) for k in val_keys}
@@ -259,8 +390,12 @@ def main():
     def validate():
         model.eval()
         with torch.no_grad():
-            gains = [accuracy(adapted(val_inputs[k])[0], k, "learned val", args.val_episodes).mean() - val_root[k]
-                     for k in val_keys]
+            if args.train_embedding == "task":
+                gains = [accuracy(lambda s: adapted(task_input(s))[0], k, "learned val", args.val_episodes).mean()
+                         - val_root[k] for k in val_keys]
+            else:
+                gains = [accuracy(adapted(val_inputs[k])[0], k, "learned val", args.val_episodes).mean() - val_root[k]
+                         for k in val_keys]
         model.train()
         return float(np.mean(gains))
 
@@ -293,9 +428,13 @@ def main():
             optimizer.zero_grad(set_to_none=True)
             for _ in range(args.episodes_per_update):
                 key = str(rng.choice(train_keys))
-                n = int(rng.choice(contexts))
-                e = as_input(bank[key][rng.choice(len(bank[key]), n, replace=False)])
-                s, q, _ = album.episode(key, "test", rng, device)  # classes the root never trained on
+                if args.train_embedding == "task":
+                    s, q, _ = album.episode(key, "test", rng, device)  # classes the root never trained on
+                    e = task_input(s)
+                else:
+                    n = int(rng.choice(contexts))
+                    e = as_input(bank[key][rng.choice(len(bank[key]), n, replace=False)])
+                    s, q, _ = album.episode(key, "test", rng, device)  # classes the root never trained on
                 params, d = adapted(e)
                 loss = F.cross_entropy(protonet_logits(functional_call(net, params, (torch.cat([s, q]),)), cfg), targets)
                 losses.append(loss.item())
@@ -357,6 +496,41 @@ def main():
         swap(args, out, study, test_keys, split, ft, root, support, dataset_input, adapted, finetune, accuracy, seed)
         return
 
+    def write_report(test, pairs, suffix, extra):
+        arms = [c[:-4] for c in test.columns if c.endswith("_acc") and c != "root_acc"]
+        report = []
+        for key in test_keys:
+            g = test[test.dataset == key]
+            row = {"dataset": key, "type": split["type"][key], "distance_to_train": split["distance_to_train"][key],
+                   "train_classes": len(classes[key]["train"]), "root_pct": g["root_acc"].mean()}
+            for a in arms:
+                diff = paired_difference(g[f"{a}_acc"].values, g["root_acc"].values, stream(seed, "bootstrap", key, a))
+                row[f"{a} gain"], row[f"{a} ci"] = diff["mean_pp"], [round(x, 2) for x in diff["ci95_pp"]]
+            for a, b in pairs:
+                diff = paired_difference(g[f"{a}_acc"].values, g[f"{b}_acc"].values, stream(seed, "bootstrap pair", key, a))
+                row[f"{a} minus {b}"], row[f"{a} minus {b} ci"] = diff["mean_pp"], [round(x, 2) for x in diff["ci95_pp"]]
+            report.append(row)
+        report = pd.DataFrame(report)
+        report.round(3).to_csv(out / f"report_test{suffix}.csv", index=False)
+        gains = [f"{a} gain" for a in arms]
+        deltas = [f"{a} minus {b}" for a, b in pairs]
+        summary = {"conditioning": args.conditioning, "rank": args.rank, "tag": args.tag, **extra,
+                   "best_val_gain_pp": round(float(best), 3), "best_step": int(best_step),
+                   "mean_gain_pp": report[gains].mean().round(3).to_dict(),
+                   "mean_difference_pp": report[deltas].mean().round(3).to_dict(),
+                   "near_mean_gain_pp": report[report["type"] == "near"][gains].mean().round(3).to_dict(),
+                   "far_mean_gain_pp": report[report["type"] == "far"][gains].mean().round(3).to_dict()}
+        save_json(out / f"summary{suffix}.json", summary)
+        with pd.option_context("display.max_columns", None, "display.width", 250):
+            print(report[["dataset", "type", "train_classes", *gains, *deltas]].round(2).to_string(index=False))
+        print("\nSummary:", json.dumps(summary, indent=2))
+        log("Saved to", out)
+
+    if args.test_protocol == "task":
+        task_test(args, out, cfg, seed, album, device, val_keys, test_keys, root, adapted, task_input,
+                  episode_accuracy, tune_net, write_report)
+        return
+
     test_csv = out / "test_episodes.csv"
     if test_csv.is_file():
         test = pd.read_csv(test_csv)
@@ -378,37 +552,7 @@ def main():
             log(f"Test: {key} done")
         test = pd.DataFrame(rows)
         test.to_csv(test_csv, index=False)
-
-    arms = [c[:-4] for c in test.columns if c.endswith("_acc") and c != "root_acc"]
-    pairs = [(f"learned+ft N={n}", f"root+ft N={n}") for n in ft]
-    report = []
-    for key in test_keys:
-        g = test[test.dataset == key]
-        row = {"dataset": key, "type": split["type"][key], "distance_to_train": split["distance_to_train"][key],
-               "train_classes": len(classes[key]["train"]), "root_pct": g["root_acc"].mean()}
-        for a in arms:
-            diff = paired_difference(g[f"{a}_acc"].values, g["root_acc"].values, stream(seed, "bootstrap", key, a))
-            row[f"{a} gain"], row[f"{a} ci"] = diff["mean_pp"], [round(x, 2) for x in diff["ci95_pp"]]
-        for a, b in pairs:
-            diff = paired_difference(g[f"{a}_acc"].values, g[f"{b}_acc"].values, stream(seed, "bootstrap pair", key, a))
-            row[f"{a} minus {b}"], row[f"{a} minus {b} ci"] = diff["mean_pp"], [round(x, 2) for x in diff["ci95_pp"]]
-        report.append(row)
-    report = pd.DataFrame(report)
-    report.round(3).to_csv(out / "report_test.csv", index=False)
-    gains = [f"{a} gain" for a in arms]
-    deltas = [f"{a} minus {b}" for a, b in pairs]
-    summary = {"conditioning": args.conditioning, "rank": args.rank, "tag": args.tag,
-               "best_val_gain_pp": round(float(best), 3), "best_step": int(best_step),
-               "mean_gain_pp": report[gains].mean().round(3).to_dict(),
-               "mean_difference_pp": report[deltas].mean().round(3).to_dict(),
-               "near_mean_gain_pp": report[report["type"] == "near"][gains].mean().round(3).to_dict(),
-               "far_mean_gain_pp": report[report["type"] == "far"][gains].mean().round(3).to_dict()}
-    save_json(out / "summary.json", summary)
-    with pd.option_context("display.max_columns", None, "display.width", 250):
-        print(report[["dataset", "type", "train_classes", *gains, *deltas]].round(2).to_string(index=False))
-    print("\nSummary:", json.dumps(summary, indent=2))
-    log("Saved to", out)
-
+    write_report(test, [(f"learned+ft N={n}", f"root+ft N={n}") for n in ft], "", {})
 
 if __name__ == "__main__":
     main()
