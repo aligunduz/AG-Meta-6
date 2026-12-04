@@ -16,6 +16,11 @@ toward the dataset's specialist direction when that specialist gained on its own
 --conditioning none gives the control: the same model with a constant input, i.e. one learned
 change for every dataset. If the embedding version is not better, the embedding adds nothing.
 
+--conditioning continued gives the extra-training baseline: no small network; ALL root weights are trained
+further with plain ProtoNet on exactly the same episodes (same draws, optimizer settings, validation and
+early stopping). The root never saw these classes, so this asks whether the gain of the learned start is
+just more source training. Its results appear under the same names ("learned" = the continued root).
+
 Early stopping on the 6 val datasets (e from their support episodes, accuracy on their test classes).
 Test on the 8 test datasets with the same support episodes (N = 5, 10, 50) and the same 200 test
 episodes as unseen_study.py: root, learned start, and both + fine-tuning with the root's settings
@@ -38,6 +43,10 @@ Per-task ablation (standard few-shot protocol; the defaults above stay the main 
   support images, pseudo-queries from augmented copies (--task-ft-aug crop) or the images themselves (none).
   Its lr and steps are chosen for root+ft on the val datasets (--task-ft-lrs, --task-ft-steps) and reused for
   learned+ft. Works with a model trained either way. Files: *_task.csv / *_task.json in the same folder.
+--task-tag <name>: a new per-task setting (e.g. a wider grid) without touching earlier results; files get
+  _task_<name>. The root's grid is the same for every model of a study, so it is saved once in the study folder.
+--task-ft-select each: the learned start also gets its own lr and steps chosen on val ("learned+ft own"),
+  reported next to learned+ft with root+ft's settings.
 """
 import argparse
 import json
@@ -78,6 +87,18 @@ class LowRankInit(nn.Module):
     def deltas(self, e):
         c = self.codes(e)
         return {n: ((self.A[i] * c[i]) @ self.B[i]).view(self.shapes[i]) for i, n in enumerate(self.names)}
+
+
+class ContinuedRoot(nn.Module):
+    """Baseline: a copy of all root weights, trained further with plain ProtoNet on the same episodes."""
+
+    def __init__(self, root):
+        super().__init__()
+        self.names = list(root)
+        self.w = nn.ParameterList([nn.Parameter(root[n].detach().clone()) for n in self.names])
+
+    def weights(self):
+        return {n: self.w[i] for i, n in enumerate(self.names)}
 
 
 def swap(args, out, study, test_keys, split, ft, root, support, dataset_input, adapted, finetune, accuracy, seed):
@@ -169,14 +190,26 @@ def crop(images, rng):
     return torch.stack(out)
 
 
-def task_test(args, out, cfg, seed, album, device, val_keys, test_keys, root, adapted, task_input,
+def task_test(args, out, study, cfg, seed, album, device, val_keys, test_keys, root, adapted, task_input,
               episode_accuracy, tune_net, write_report):
     """Standard few-shot protocol: every test episode on its own, using only its own support set."""
     lrs = [float(x) for x in args.task_ft_lrs.split(",")]
     steps = sorted(int(x) for x in args.task_ft_steps.split(","))
     shot = cfg["shot"]
-    save_json(out / "settings_task_test.json", {k: getattr(args, k) for k in (
-        "task_ft_lrs", "task_ft_steps", "task_ft_aug", "task_val_episodes", "test_episodes")}, match=True)
+    tag = f"_{args.task_tag}" if args.task_tag else ""
+    grid_settings = {k: getattr(args, k) for k in ("task_ft_lrs", "task_ft_steps", "task_ft_aug", "task_val_episodes")}
+    test_settings = {**grid_settings, "test_episodes": args.test_episodes}
+    if args.task_ft_select != "root":
+        test_settings["task_ft_select"] = args.task_ft_select
+    if tag:  # the root's grid is the same for every model of the study: computed once, shared
+        root_grid_csv = study / f"val_grid_root_task{tag}.csv"
+        save_json(study / f"settings_root_grid_task{tag}.json", grid_settings, match=True)
+        save_json(out / f"settings_task{tag}.json", test_settings, match=True)
+        selected_json = out / f"selected_task{tag}.json"
+    else:  # first version: everything in the model's folder
+        root_grid_csv = out / "val_grid_task_ft.csv"
+        save_json(out / "settings_task_test.json", test_settings, match=True)
+        selected_json = out / "selected_task_ft.json"
     labels = torch.arange(5, device=device).repeat_interleave(shot)
 
     def finetune(start, s, q, lr, checks, rng):
@@ -202,36 +235,50 @@ def task_test(args, out, cfg, seed, album, device, val_keys, test_keys, root, ad
                 scores[step] = episode_accuracy(tune_net.state_dict(), s, q)
         return scores
 
-    # Fine-tuning lr and steps: chosen for root+ft on the val datasets' test classes, reused for learned+ft
-    grid_csv = out / "val_grid_task_ft.csv"
-    if grid_csv.is_file():
-        grid = pd.read_csv(grid_csv)
-        log("Task fine-tuning grid: loaded")
-    else:
+    @torch.no_grad()
+    def learned_start(s):  # embedding of this episode's support set only
+        return adapted(task_input(s))[0]
+
+    def grid(start_of, csv, name):
+        """Val accuracy of start + fine-tuning for every lr and step count (step 0 = the start itself)."""
+        if csv.is_file():
+            log(f"Task fine-tuning grid ({name}): loaded")
+            return pd.read_csv(csv)
         rows = []
         for key in val_keys:
             rng = stream(seed, "task ft val", key)
             for i in range(args.task_val_episodes):
                 s, q, _ = album.episode(key, "test", rng, device)
+                start = start_of(s)
                 for lr in lrs:
-                    accs = finetune(root, s, q, lr, [0, *steps], stream(seed, "task ft aug val", key, i))
+                    accs = finetune(start, s, q, lr, [0, *steps], stream(seed, "task ft aug val", key, i))
                     rows += [{"dataset": key, "episode": i, "lr": lr, "steps": k, "acc": v} for k, v in accs.items()]
-            log(f"Task fine-tuning grid: {key} done")
-        grid = pd.DataFrame(rows)
-        grid.to_csv(grid_csv, index=False)
-    means = grid.groupby(["lr", "steps", "dataset"])["acc"].mean().groupby(["lr", "steps"]).mean()
-    val_root = float(means[means.index.get_level_values("steps") == 0].mean())
-    lr, n_steps = means[means.index.get_level_values("steps").isin(steps)].idxmax()
-    lr, n_steps = float(lr), int(n_steps)
-    selected = {"lr": lr, "steps": n_steps, "aug": args.task_ft_aug, "val_root_pct": round(val_root, 3),
-                "val_root+ft_pct": round(float(means[(lr, n_steps)]), 3),
-                "val_gain_pp": round(float(means[(lr, n_steps)]) - val_root, 3)}
-    save_json(out / "selected_task_ft.json", selected)
-    print("\nVal accuracy % of root+ft per task (rows: lr, columns: steps; 0 = root):")
-    print(means.unstack("steps").round(2).to_string())
-    log(f"Task fine-tuning chosen: lr {lr:g}, {n_steps} steps (val gain {selected['val_gain_pp']:+.2f} pp)")
+            log(f"Task fine-tuning grid ({name}): {key} done")
+        g = pd.DataFrame(rows)
+        g.to_csv(csv, index=False)
+        return g
 
-    test_csv = out / "test_episodes_task.csv"
+    def choose(g, name):
+        means = g.groupby(["lr", "steps", "dataset"])["acc"].mean().groupby(["lr", "steps"]).mean()
+        base = float(means[means.index.get_level_values("steps") == 0].mean())
+        lr, n = means[means.index.get_level_values("steps").isin(steps)].idxmax()
+        best = float(means[(lr, n)])
+        print(f"\nVal accuracy % of {name} per task (rows: lr, columns: steps; 0 = no fine-tuning):")
+        print(means.unstack("steps").round(2).to_string())
+        log(f"{name}: chosen lr {float(lr):g}, {int(n)} steps (val gain over its start {best - base:+.2f} pp)")
+        return {"lr": float(lr), "steps": int(n), "val_start_pct": round(base, 3), "val_ft_pct": round(best, 3),
+                "val_gain_pp": round(best - base, 3)}
+
+    # Fine-tuning settings chosen on the val datasets' test classes: for root+ft (also used for learned+ft), and
+    # with --task-ft-select each, separately for the learned start too ("learned+ft own").
+    selected = {"aug": args.task_ft_aug, "root+ft": choose(grid(lambda s: root, root_grid_csv, "root"), "root+ft")}
+    if args.task_ft_select == "each":
+        selected["learned+ft own"] = choose(grid(learned_start, out / f"val_grid_learned_task{tag}.csv", "learned"),
+                                            "learned+ft own")
+    save_json(selected_json, selected)
+    r, own = selected["root+ft"], selected.get("learned+ft own")
+
+    test_csv = out / f"test_episodes_task{tag}.csv"
     if test_csv.is_file():
         test = pd.read_csv(test_csv)
         log("Task test: loaded")
@@ -241,26 +288,33 @@ def task_test(args, out, cfg, seed, album, device, val_keys, test_keys, root, ad
             rng = stream(seed, "test", key)  # the same 200 test episodes as the dataset protocol
             for i in range(args.test_episodes):
                 s, q, _ = album.episode(key, "test", rng, device)
-                with torch.no_grad():
-                    start = adapted(task_input(s))[0]  # embedding of this episode's support set only
-                rows.append({"dataset": key, "episode": i,
-                             "root_acc": episode_accuracy(root, s, q),
-                             "learned_acc": episode_accuracy(start, s, q),
-                             "root+ft_acc": finetune(root, s, q, lr, [n_steps], stream(seed, "task ft aug", key, i))[n_steps],
-                             "learned+ft_acc": finetune(start, s, q, lr, [n_steps], stream(seed, "task ft aug", key, i))[n_steps]})
+                start = learned_start(s)
+                aug = lambda: stream(seed, "task ft aug", key, i)
+                row = {"dataset": key, "episode": i,
+                       "root_acc": episode_accuracy(root, s, q),
+                       "learned_acc": episode_accuracy(start, s, q),
+                       "root+ft_acc": finetune(root, s, q, r["lr"], [r["steps"]], aug())[r["steps"]],
+                       "learned+ft_acc": finetune(start, s, q, r["lr"], [r["steps"]], aug())[r["steps"]]}
+                if own is not None:
+                    same = (own["lr"], own["steps"]) == (r["lr"], r["steps"])
+                    row["learned+ft own_acc"] = (row["learned+ft_acc"] if same else
+                                                 finetune(start, s, q, own["lr"], [own["steps"]], aug())[own["steps"]])
+                rows.append(row)
             log(f"Task test: {key} done")
         test = pd.DataFrame(rows)
         test.to_csv(test_csv, index=False)
-    write_report(test, [("learned+ft", "root+ft")], "_task",
-                 {"protocol": "task", "train_embedding": args.train_embedding, "shot": shot, "fine_tuning": selected})
-
+    pairs = [("learned+ft", "root+ft")] + ([("learned+ft own", "root+ft")] if own is not None else [])
+    write_report(test, pairs, f"_task{tag}",
+                 {"protocol": "task", "task_tag": args.task_tag, "train_embedding": args.train_embedding,
+                  "shot": shot, "fine_tuning": selected})
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--study", required=True, type=Path, help="Output folder of unseen_study.py")
-    parser.add_argument("--conditioning", choices=["embedding", "none"], default="embedding")
+    parser.add_argument("--conditioning", choices=["embedding", "none", "continued"], default="embedding",
+                        help="continued = baseline: the whole root trained further on the same episodes")
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--hidden", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -288,6 +342,10 @@ def main():
     parser.add_argument("--task-ft-aug", choices=["crop", "none"], default="crop",
                         help="Pseudo-queries for per-task fine-tuning: random crops of the support images, or the images")
     parser.add_argument("--task-val-episodes", type=int, default=50, help="Val episodes per val dataset for the choice")
+    parser.add_argument("--task-ft-select", choices=["root", "each"], default="root",
+                        help="root: learned+ft uses root+ft's settings; each: also report learned+ft with its own settings")
+    parser.add_argument("--task-tag", default="",
+                        help="Name for a new per-task setting (other grid); files get _task_<tag>, old results stay")
     args = parser.parse_args()
     contexts = [int(x) for x in args.context.split(",")]
 
@@ -300,7 +358,8 @@ def main():
     out = study / (f"learned_init_{args.conditioning}_r{args.rank}" + ("_taskemb" if args.train_embedding == "task" else "")
                    + (f"_{args.tag}" if args.tag else ""))
     out.mkdir(exist_ok=True)
-    test_only = ("swap_test", "swap_n", "test_protocol", "task_ft_lrs", "task_ft_steps", "task_ft_aug", "task_val_episodes")
+    test_only = ("swap_test", "swap_n", "test_protocol", "task_ft_lrs", "task_ft_steps", "task_ft_aug", "task_val_episodes",
+                 "task_ft_select", "task_tag")
     run_settings = {k: v for k, v in vars(args).items()
                     if k not in ("config", "data", "study", "tag", "weight_decay", "train_embedding", *test_only)}
     if args.weight_decay:
@@ -328,6 +387,8 @@ def main():
     targets = torch.arange(5, device=device).repeat_interleave(cfg["query"])
 
     # Specialist directions (conv layers) for the guide loss: only specialists that gained on their own val classes
+    if args.conditioning == "continued" and (args.guide > 0 or args.swap_test):
+        raise ValueError("The continued root has no guide loss and no swap test: use --guide 0, no --swap-test")
     guide_delta = {}
     if args.guide > 0:
         for k in train_keys:
@@ -362,11 +423,19 @@ def main():
     def task_input(s):  # one episode's own support set
         return as_input([embedding(net, s)])
 
-    model = LowRankInit(root, conv_names, args.rank, len(center), args.hidden, args.conditioning)
-    log(f"Learned parameters: {sum(p.numel() for p in model.parameters()):,} "
-        f"(code: {len(conv_names) * args.rank} numbers over {len(conv_names)} conv layers)")
+    if args.conditioning == "continued":
+        model = ContinuedRoot(root)
+        log(f"Continued root: all {sum(p.numel() for p in model.parameters()):,} weights trained further "
+            f"with plain ProtoNet on the same episodes (no embedding)")
+    else:
+        model = LowRankInit(root, conv_names, args.rank, len(center), args.hidden, args.conditioning)
+        log(f"Learned parameters: {sum(p.numel() for p in model.parameters()):,} "
+            f"(code: {len(conv_names) * args.rank} numbers over {len(conv_names)} conv layers)")
 
     def adapted(e):
+        if args.conditioning == "continued":  # the same weights for every dataset; e is ignored
+            params = model.weights()
+            return params, {n: params[n] - root[n] for n in conv_names}
         d = model.deltas(e)
         return {**root, **{n: root[n] + d[n] for n in conv_names}}, d
 
@@ -527,7 +596,7 @@ def main():
         log("Saved to", out)
 
     if args.test_protocol == "task":
-        task_test(args, out, cfg, seed, album, device, val_keys, test_keys, root, adapted, task_input,
+        task_test(args, out, study, cfg, seed, album, device, val_keys, test_keys, root, adapted, task_input,
                   episode_accuracy, tune_net, write_report)
         return
 
