@@ -28,6 +28,12 @@ Second phase (starting points for fine-tuning): the same plain fine-tuning, but 
               cosine with the new dataset's Adam-scaled descent direction); "good" = own-val gain over the root
               >= --spec-min-gain. The gradient only chooses among directions that worked for other datasets.
   specrandom  control: the same number of good specialists, chosen at random, equal weights
+  bankgrad    the same idea with the point bank's mini-specialists (point_bank.py, folder point_bank_<--bank-tag> of
+              this study), which were trained on classes the root never saw: only those whose gain on their own kept
+              classes is >= --bank-min-gain. The new dataset's Adam-scaled descent direction is compared with each
+              one's sketched change (the bank's own sketch); the top --bank-top are retrained from their saved class
+              lists (same episodes and settings as the bank) and combined with their cosines as weights.
+  bankrandom  control: as many good bank mini-specialists as bankgrad used, chosen at random, equal weights
 Start step d, learning rate and passes are chosen per N and per start on the val datasets, then
 applied unchanged to the test datasets. This asks whether the built point is a better start than the root.
 --starts-tag <name> runs this phase with another grid (e.g. larger steps d, gentler fine-tuning) into files
@@ -68,6 +74,7 @@ from torch.nn import functional as F
 
 from episodes import Album, stream
 from learner import embedding, new_encoder
+from point_bank import Sketch
 from run import paired_difference, save_json, save_state
 from specialist_study import (accuracy_on, log, protonet_logits, protonet_score, protonet_step, split_classes,
                               train_model)
@@ -191,6 +198,11 @@ def main():
                         help="specgrad/specrandom: use only source specialists whose own-val gain over the root is >= this (pp)")
     parser.add_argument("--spec-top", type=int, default=3,
                         help="specgrad: the top-k good specialists by cosine with the new dataset's descent direction")
+    parser.add_argument("--bank-tag", default="v2", help="bankgrad/bankrandom: the bank folder point_bank_<tag>")
+    parser.add_argument("--bank-min-gain", type=float, default=3.0,
+                        help="bankgrad/bankrandom: a bank mini-specialist is good if its gain on its kept classes is >= this")
+    parser.add_argument("--bank-top", type=int, default=3,
+                        help="bankgrad: number of good bank mini-specialists combined (highest cosines)")
     parser.add_argument("--start-ft-lrs", default="1e-4,3e-5", help="Fine-tuning learning rates (all starts)")
     parser.add_argument("--start-ft-passes", default="5,10", help="Fine-tuning passes (all starts)")
     parser.add_argument("--starts-tag", default="",
@@ -208,8 +220,9 @@ def main():
     Ns, alphas, steps = floats(args.support_episodes, int), floats(args.alphas), floats(args.steps)
     phases = args.phases.split(",")
     kinds = args.start_kinds.split(",")
-    if "root" not in kinds or not set(kinds) <= {"root", "gradient", "mix", "specgrad", "specrandom"}:
-        raise ValueError("--start-kinds must include root and use only root, gradient, mix, specgrad, specrandom")
+    all_kinds = ["root", "gradient", "mix", "specgrad", "specrandom", "bankgrad", "bankrandom"]
+    if "root" not in kinds or not set(kinds) <= set(all_kinds):
+        raise ValueError(f"--start-kinds must include root and use only {', '.join(all_kinds)}")
     if "formula" in phases and "starts" not in phases:
         raise ValueError("The formula phase needs the starts phase (the root's fine-tuning settings)")
     needs_source = "onestep" in phases or "formula" in phases or (
@@ -236,7 +249,8 @@ def main():
                 if k not in ("config", "data", "output", "neutral_embeddings", "updates", "every", "patience",
                              "start_steps", "start_alpha", "start_ft_lrs", "start_ft_passes", "formula_weights",
                              "formula_steps", "formula_min_val_gain", "formula_embed_episodes", "phases",
-                             "start_kinds", "specialists", "train_set", "starts_tag", "spec_min_gain", "spec_top")}
+                             "start_kinds", "specialists", "train_set", "starts_tag", "spec_min_gain", "spec_top",
+                             "bank_tag", "bank_min_gain", "bank_top")}
     if fixed_train is not None:
         settings["train_set"] = sorted(fixed_train)
     settings.update({k: cfg[k] for k in ("query", "outer_lr", "episodes_per_update")})
@@ -493,6 +507,62 @@ def main():
             log("Good source specialists (own-val gain over the root, pp):", {k: round(val_gain[k], 2) for k in good})
         spec_choices = {}
 
+        bank_kinds = [k for k in kinds if k in ("bankgrad", "bankrandom")]
+        if bank_kinds:
+            # good mini-specialists of the point bank (trained on training datasets' classes the root never saw)
+            pb_dir = out / ("point_bank" + (f"_{args.bank_tag}" if args.bank_tag else ""))
+            pb_set = json.loads((pb_dir / "settings.json").read_text())
+            pb_ft = json.loads((pb_dir / "settings_bank.json").read_text())
+            shards = sorted(p for p in pb_dir.glob("points_*.npz")
+                            if not p.name.endswith(".tmp.npz") and p.with_suffix(".json").is_file())
+            if not shards:
+                raise FileNotFoundError(f"No finished point-bank shards in {pb_dir}")
+            pb_gain, pb_sk, pb_meta = [], [], []
+            for p in shards:
+                z = np.load(p)
+                pb_gain.append(z["gain_pp"])
+                pb_sk.append(z["delta_sketch"])
+                pb_meta += json.loads(p.with_suffix(".json").read_text())
+            pb_gain = np.concatenate(pb_gain)
+            pb_total = len(pb_gain)
+            keep = np.flatnonzero(pb_gain >= args.bank_min_gain)
+            if len(keep) == 0:
+                raise RuntimeError(f"No bank mini-specialist has a gain >= {args.bank_min_gain} pp")
+            pb_B = np.concatenate(pb_sk)[keep].reshape(len(keep), -1).astype(np.float64)
+            pb_B /= np.maximum(np.linalg.norm(pb_B, axis=1, keepdims=True), 1e-12)
+            pb_meta, pb_gain = [pb_meta[i] for i in keep], pb_gain[keep]
+            pb_sketch = Sketch({n: tuple(root[n].shape) for n in names}, pb_set["sketch_dim"], pb_set["seed"], device)
+            log(f"Point bank ({pb_dir.name}): {len(keep)} of {pb_total} mini-specialists with gain "
+                f">= {args.bank_min_gain:g} pp")
+
+        def retrain(j):
+            """Good bank point j's mini-specialist, retrained as point_bank.py did (same episodes); unit change."""
+            m = pb_meta[j]
+            cls = [tuple(c.split("/", 1)) for c in m["ft_classes"]]
+            rng = stream(pb_set["seed"], "point ft", m["point"])
+            net.load_state_dict(root)
+            net.train()
+            optimizer = torch.optim.Adam(net.parameters(), lr=pb_ft["ft_lr"])
+            for _ in range(pb_ft["ft_steps"]):
+                picked = rng.choice(len(cls), 5, replace=False)
+                draws = [album.images[cls[c][0]][rng.choice(album.indices[cls[c][0]][cls[c][1]],
+                                                            args.shot + cfg["query"], replace=False)] for c in picked]
+                s, q = (torch.from_numpy(np.concatenate(part)).permute(0, 3, 1, 2).to(device, torch.float32).div_(255)
+                        for part in ([d[:args.shot] for d in draws], [d[args.shot:] for d in draws]))
+                optimizer.zero_grad(set_to_none=True)
+                F.cross_entropy(protonet_logits(net(torch.cat([s, q])), cfg), targets).backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 10)
+                optimizer.step()
+            net.eval()
+            return unit({n: p.detach() - root[n] for n, p in net.named_parameters()})
+
+        def bank_info(j, cos):
+            sources = {}
+            for c in pb_meta[j]["ft_classes"]:
+                sources[c.split("/", 1)[0]] = sources.get(c.split("/", 1)[0], 0) + 1
+            return {"point": pb_meta[j]["point"], "cos": round(float(cos[j]), 4), "gain_pp": round(float(pb_gain[j]), 2),
+                    "classes_from": sources}
+
         def dot(a, b):
             return sum((a[n] * b[n]).sum() for n in names).item()
 
@@ -519,6 +589,31 @@ def main():
                 chosen_random = [good[i] for i in sorted(pick.tolist())]
                 combos["specrandom"] = unit({n: sum(spec_dir[k][n] for k in chosen_random) for n in names})
                 spec_choices.setdefault(f"{key} N={len(episodes)}", {})["random"] = chosen_random
+            if bank_kinds:
+                gs = pb_sketch(g).reshape(-1).astype(np.float64)
+                bcos = pb_B @ (gs / np.linalg.norm(gs))  # cosine with each good bank mini-specialist's change
+                record = spec_choices.setdefault(f"{key} N={len(episodes)}", {})
+                record["bank_cos_p50_p90_max"] = [round(float(x), 4) for x in np.percentile(bcos, [50, 90, 100])]
+                used = []
+                if "bankgrad" in kinds:
+                    top = np.argsort(-bcos)[:args.bank_top].tolist()
+                    w = {j: max(float(bcos[j]), 0.0) for j in top}
+                    if sum(w.values()) == 0:
+                        w = {top[0]: 1.0}
+                    used = list(w)
+                    dirs = {j: retrain(j) for j in used}
+                    combos["bankgrad"] = unit({n: sum(w[j] * dirs[j][n] for j in used) for n in names})
+                    record["bank_used"] = [{**bank_info(j, bcos), "weight": round(w[j], 4)} for j in used]
+                    del dirs
+                if "bankrandom" in kinds:  # control: as many good bank mini-specialists, chosen at random
+                    pick = stream(args.seed, "bankrandom", key, len(episodes)).choice(
+                        len(pb_meta), len(used) if used else args.bank_top, replace=False).tolist()
+                    dirs = [retrain(j) for j in pick]
+                    combos["bankrandom"] = unit({n: sum(d[n] for d in dirs) for n in names})
+                    record["bank_random"] = [bank_info(j, bcos) for j in pick]
+                    del dirs
+                log(f"{key} N={len(episodes)}: bank cosines median {record['bank_cos_p50_p90_max'][0]:+.3f}, "
+                    f"max {record['bank_cos_p50_p90_max'][2]:+.3f}")
             for d in start_steps:
                 if "gradient" in kinds:
                     built[("gradient", d)] = step_from_root(g, d)
@@ -535,7 +630,9 @@ def main():
                                                  "tune_episodes": args.tune_episodes, "test_episodes": args.test_episodes,
                                                  **({"start_kinds": kinds} if kinds != ["root", "gradient", "mix"] else {}),
                                                  **({"spec_min_gain": args.spec_min_gain, "spec_top": args.spec_top}
-                                                    if spec_kinds else {})},
+                                                    if spec_kinds else {}),
+                                                 **({"bank_tag": args.bank_tag, "bank_min_gain": args.bank_min_gain,
+                                                     "bank_top": args.bank_top} if bank_kinds else {})},
                   match=True)
         sgrid_csv = out / f"val_grid_start_ft{st}.csv"
         if sgrid_csv.is_file():
