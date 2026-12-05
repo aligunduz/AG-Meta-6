@@ -34,6 +34,15 @@ Second phase (starting points for fine-tuning): the same plain fine-tuning, but 
               one's sketched change (the bank's own sketch); the top --bank-top are retrained from their saved class
               lists (same episodes and settings as the bank) and combined with their cosines as weights.
   bankrandom  control: as many good bank mini-specialists as bankgrad used, chosen at random, equal weights
+  specopt     root + sum_j w_j * (specialist_j - root) over the good source specialists (raw changes: w_j = 1 alone is
+              specialist j; signed w, no step d). w is fitted with Adam (only w trained) on the N support episodes' own
+              ProtoNet loss + reg * |w|^2, F passes, starting at w = 0 (the root). Chosen on the val datasets, per N:
+                1. fitting settings (--opt-lrs, --opt-passes F, --opt-regs), each followed by the root's selected
+                   fine-tuning (same learning rate and passes);
+                2. the usual fine-tuning grid (learning rate, passes P) from the fitted start;
+                3. the root's learning rate for F and for F + P passes (pass-matched controls).
+              Test arms: specopt alone, specopt+ft, specopt+ft with the root's settings, root+ft(F), root+ft(F+P).
+              Fitted coefficients and the distance from the root go to spec_choices_start_ft*.json.
 Start step d, learning rate and passes are chosen per N and per start on the val datasets, then
 applied unchanged to the test datasets. This asks whether the built point is a better start than the root.
 --starts-tag <name> runs this phase with another grid (e.g. larger steps d, gentler fine-tuning) into files
@@ -70,6 +79,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from torch.func import functional_call
 from torch.nn import functional as F
 
 from episodes import Album, stream
@@ -203,6 +213,9 @@ def main():
                         help="bankgrad/bankrandom: a bank mini-specialist is good if its gain on its kept classes is >= this")
     parser.add_argument("--bank-top", type=int, default=3,
                         help="bankgrad: number of good bank mini-specialists combined (highest cosines)")
+    parser.add_argument("--opt-lrs", default="1e-2,3e-2,1e-1", help="specopt: Adam learning rates of the coefficients")
+    parser.add_argument("--opt-passes", default="2,5,10", help="specopt: fitting passes F over the N support episodes")
+    parser.add_argument("--opt-regs", default="0,0.1", help="specopt: L2 penalty on the coefficients")
     parser.add_argument("--start-ft-lrs", default="1e-4,3e-5", help="Fine-tuning learning rates (all starts)")
     parser.add_argument("--start-ft-passes", default="5,10", help="Fine-tuning passes (all starts)")
     parser.add_argument("--starts-tag", default="",
@@ -220,13 +233,13 @@ def main():
     Ns, alphas, steps = floats(args.support_episodes, int), floats(args.alphas), floats(args.steps)
     phases = args.phases.split(",")
     kinds = args.start_kinds.split(",")
-    all_kinds = ["root", "gradient", "mix", "specgrad", "specrandom", "bankgrad", "bankrandom"]
+    all_kinds = ["root", "gradient", "mix", "specgrad", "specrandom", "bankgrad", "bankrandom", "specopt"]
     if "root" not in kinds or not set(kinds) <= set(all_kinds):
         raise ValueError(f"--start-kinds must include root and use only {', '.join(all_kinds)}")
     if "formula" in phases and "starts" not in phases:
         raise ValueError("The formula phase needs the starts phase (the root's fine-tuning settings)")
     needs_source = "onestep" in phases or "formula" in phases or (
-        "starts" in phases and bool({"mix", "specgrad", "specrandom"} & set(kinds)))
+        "starts" in phases and bool({"mix", "specgrad", "specrandom", "specopt"} & set(kinds)))
     if needs_source and args.specialists == "test":
         raise ValueError("These phases need the source specialists; use --specialists all")
     ft_lrs, ft_passes = floats(args.ft_lrs), floats(args.ft_passes, int)
@@ -250,7 +263,7 @@ def main():
                              "start_steps", "start_alpha", "start_ft_lrs", "start_ft_passes", "formula_weights",
                              "formula_steps", "formula_min_val_gain", "formula_embed_episodes", "phases",
                              "start_kinds", "specialists", "train_set", "starts_tag", "spec_min_gain", "spec_top",
-                             "bank_tag", "bank_min_gain", "bank_top")}
+                             "bank_tag", "bank_min_gain", "bank_top", "opt_lrs", "opt_passes", "opt_regs")}
     if fixed_train is not None:
         settings["train_set"] = sorted(fixed_train)
     settings.update({k: cfg[k] for k in ("query", "outer_lr", "episodes_per_update")})
@@ -495,8 +508,9 @@ def main():
         # ---------------- second phase: built points as starting points for fine-tuning ----------------
         start_steps = floats(args.start_steps)
         start_lrs, start_passes = floats(args.start_ft_lrs), floats(args.start_ft_passes, int)
+        opt_lrs, opt_passes, opt_regs = floats(args.opt_lrs), floats(args.opt_passes, int), floats(args.opt_regs)
 
-        spec_kinds = [k for k in kinds if k in ("specgrad", "specrandom")]
+        spec_kinds = [k for k in kinds if k in ("specgrad", "specrandom", "specopt")]
         if spec_kinds:
             # good source specialists only: those that beat the root on their own val classes
             good = [k for k in train_keys if val_gain[k] >= args.spec_min_gain]
@@ -506,6 +520,34 @@ def main():
             spec_dir = {k: unit({n: bank[k][n] - root[n] for n in names}) for k in good}
             log("Good source specialists (own-val gain over the root, pp):", {k: round(val_gain[k], 2) for k in good})
         spec_choices = {}
+
+        if "specopt" in kinds:
+            # raw specialist changes (not unit length), stacked per weight tensor: w[j] = 1 alone reconstructs specialist j
+            opt_D = {n: torch.stack([bank[k][n] - root[n] for k in good]) for n in names}
+
+        def mixed_state(w):
+            return {k: (root[k] + torch.tensordot(w, opt_D[k], dims=1)).detach() if k in opt_D else root[k] for k in root}
+
+        def fit_specialist_weights(episodes, lr, passes, reg):
+            """specopt: one signed coefficient per good source specialist, fitted on the support episodes (only w trained).
+            passes: an int, or a list of pass counts saved along one Adam run (the same as separate runs: no schedule)."""
+            saves = sorted(passes) if isinstance(passes, list) else [passes]
+            net.load_state_dict(root)
+            net.train()
+            w = torch.zeros(len(good), device=device, requires_grad=True)
+            optimizer = torch.optim.Adam([w], lr=lr)
+            saved = {}
+            for done in range(1, saves[-1] + 1):  # one step per episode, as in finetune()
+                for s, q, _meta in episodes:
+                    mixed = {n: root[n] + torch.tensordot(w, opt_D[n], dims=1) for n in names}
+                    logits = protonet_logits(functional_call(net, mixed, (torch.cat([s, q]),)), cfg)
+                    loss = F.cross_entropy(logits, targets) + reg * w.square().sum()
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    optimizer.step()
+                if done in saves:
+                    saved[done] = w.detach().clone()
+            return saved if isinstance(passes, list) else saved[passes]
 
         bank_kinds = [k for k in kinds if k in ("bankgrad", "bankrandom")]
         if bank_kinds:
@@ -632,7 +674,9 @@ def main():
                                                  **({"spec_min_gain": args.spec_min_gain, "spec_top": args.spec_top}
                                                     if spec_kinds else {}),
                                                  **({"bank_tag": args.bank_tag, "bank_min_gain": args.bank_min_gain,
-                                                     "bank_top": args.bank_top} if bank_kinds else {})},
+                                                     "bank_top": args.bank_top} if bank_kinds else {}),
+                                                 **({"opt_lrs": opt_lrs, "opt_passes": opt_passes, "opt_regs": opt_regs}
+                                                    if "specopt" in kinds else {})},
                   match=True)
         sgrid_csv = out / f"val_grid_start_ft{st}.csv"
         if sgrid_csv.is_file():
@@ -659,11 +703,95 @@ def main():
 
         chosen = {}
         for n in Ns:
-            for start in kinds:
+            for start in [k for k in kinds if k != "specopt"]:
                 part = sgrid[(sgrid.start == start) & (sgrid.N == n)].groupby(["step", "lr", "passes"])["gain_pp"].mean()
                 d, lr, p = part.idxmax()
                 chosen[f"{start}+ft N={n}"] = {"start": start, "N": n, "step": float(d), "lr": float(lr),
                                                 "passes": int(p), "val_gain_pp": float(part.max())}
+
+        if "specopt" in kinds:
+            def val_grid(path, label, make_arms):
+                """Runs make_arms(key, n, episodes) -> (arms, meta) on every val dataset and N; gains over the root."""
+                if path.is_file():
+                    log(f"{label}: loaded")
+                    return pd.read_csv(path)
+                rows = []
+                for key in val_keys:
+                    episodes = support(key, max(Ns))
+                    for n in Ns:
+                        arms, meta = make_arms(key, n, episodes[:n])
+                        acc = evaluate({"root": root, **arms}, key, "tune", args.tune_episodes)
+                        rows += [{"dataset": key, "N": n, **m, "gain_pp": float((acc[a] - acc["root"]).mean()),
+                                  **({"alone_gain_pp": float((acc[f"{a} alone"] - acc["root"]).mean())}
+                                     if f"{a} alone" in acc else {})} for a, m in meta.items()]
+                        del arms
+                    log(f"{label}: {key} done")
+                grid = pd.DataFrame(rows)
+                grid.to_csv(path, index=False)
+                return grid
+
+            # 1. fitting settings, each followed by the root's selected fine-tuning (same learning rate and passes)
+            def fit_arms(key, n, episodes):
+                base, arms, meta = chosen[f"root+ft N={n}"], {}, {}
+                for olr in opt_lrs:
+                    for reg in opt_regs:
+                        ws = fit_specialist_weights(episodes, olr, opt_passes, reg)  # one run, saved at every F
+                        for fp in opt_passes:
+                            w = ws[fp]
+                            init, name = mixed_state(w), f"lr={olr} F={fp} reg={reg}"
+                            arms[f"{name} alone"] = init
+                            arms[name] = finetune(episodes, base["lr"], base["passes"], init)
+                            meta[name] = {"opt_lr": olr, "fit_passes": fp, "reg": reg, "w": json.dumps(w.tolist())}
+                return arms, meta
+
+            fgrid = val_grid(out / f"val_grid_specopt_fit{st}.csv", "specopt fitting grid", fit_arms)
+            fit_sel = {}
+            for n in Ns:
+                part = fgrid[fgrid.N == n].groupby(["opt_lr", "fit_passes", "reg"])
+                olr, fp, reg = part["gain_pp"].mean().idxmax()
+                fit_sel[n] = {"opt_lr": float(olr), "fit_passes": int(fp), "reg": float(reg),
+                              "val_gain_pp_root_ft_settings": float(part["gain_pp"].mean().max()),
+                              "val_alone_gain_pp": float(part["alone_gain_pp"].mean()[(olr, fp, reg)])}
+
+            # 2. the usual fine-tuning grid from the fitted start (its coefficients reused from step 1, no new fit)
+            def ft_arms(key, n, episodes):
+                s = fit_sel[n]
+                hit = fgrid[(fgrid.dataset == key) & (fgrid.N == n) & (fgrid.opt_lr == s["opt_lr"])
+                            & (fgrid.fit_passes == s["fit_passes"]) & (fgrid.reg == s["reg"])]
+                init = mixed_state(torch.tensor(json.loads(hit["w"].iloc[0]), device=device))
+                arms, meta = {}, {}
+                for lr in start_lrs:
+                    for p in start_passes:
+                        arms[f"lr={lr} P={p}"] = finetune(episodes, lr, p, init)
+                        meta[f"lr={lr} P={p}"] = {"lr": lr, "passes": p}
+                return arms, meta
+
+            ogrid = val_grid(out / f"val_grid_specopt_ft{st}.csv", "specopt fine-tuning grid", ft_arms)
+            for n in Ns:
+                part = ogrid[ogrid.N == n].groupby(["lr", "passes"])["gain_pp"].mean()
+                lr, p = part.idxmax()
+                fit_sel[n].update({"lr": float(lr), "passes": int(p), "val_gain_pp": float(part.max())})
+
+            # 3. pass-matched root controls: the root fine-tuned for F and for F + P passes, learning rate chosen on val
+            budgets = {n: sorted({fit_sel[n]["fit_passes"], fit_sel[n]["fit_passes"] + fit_sel[n]["passes"]}) for n in Ns}
+
+            def root_arms(key, n, episodes):
+                arms, meta = {}, {}
+                for b in budgets[n]:
+                    for lr in start_lrs:
+                        arms[f"lr={lr} passes={b}"] = finetune(episodes, lr, b)
+                        meta[f"lr={lr} passes={b}"] = {"lr": lr, "passes": b}
+                return arms, meta
+
+            rgrid = val_grid(out / f"val_grid_specopt_root{st}.csv", "pass-matched root grid", root_arms)
+            for n in Ns:
+                for tag, b in (("F", fit_sel[n]["fit_passes"]), ("F+P", fit_sel[n]["fit_passes"] + fit_sel[n]["passes"])):
+                    part = rgrid[(rgrid.N == n) & (rgrid.passes == b)].groupby("lr")["gain_pp"].mean()
+                    if part.empty:
+                        raise RuntimeError(f"{out / f'val_grid_specopt_root{st}.csv'} lacks {b} passes at N={n}; delete it")
+                    fit_sel[n].update({f"root_lr_{tag}": float(part.idxmax()), f"root_passes_{tag}": int(b),
+                                       f"root_val_gain_pp_{tag}": float(part.max())})
+                chosen[f"specopt+ft N={n}"] = {"start": "specopt", "N": n, "step": 0.0, **fit_sel[n]}
         save_json(out / f"selected_start_ft{st}.json", chosen)
         log("Selected on validation (start + fine-tune):", json.dumps(chosen))
 
@@ -680,11 +808,24 @@ def main():
                     built = starts(episodes[:n], key)
                     base = chosen[f"root+ft N={n}"]
                     for name, c in chosen.items():
-                        if c["N"] == n:
-                            arms[name] = finetune(episodes[:n], c["lr"], c["passes"], built[(c["start"], c["step"])])
-                            if c["start"] != "root":  # same start, root's fine-tuning settings: isolates the start
-                                arms[f"{c['start']}+ft(root settings) N={n}"] = finetune(
-                                    episodes[:n], base["lr"], base["passes"], built[(c["start"], c["step"])])
+                        if c["N"] != n:
+                            continue
+                        if c["start"] == "specopt":
+                            w = fit_specialist_weights(episodes[:n], c["opt_lr"], c["fit_passes"], c["reg"])
+                            init = mixed_state(w)
+                            arms[f"specopt N={n}"] = init  # scored before any fine-tuning
+                            arms[name] = finetune(episodes[:n], c["lr"], c["passes"], init)
+                            arms[f"specopt+ft(root settings) N={n}"] = finetune(episodes[:n], base["lr"], base["passes"], init)
+                            arms[f"root+ft(F) N={n}"] = finetune(episodes[:n], c["root_lr_F"], c["root_passes_F"])
+                            arms[f"root+ft(F+P) N={n}"] = finetune(episodes[:n], c["root_lr_F+P"], c["root_passes_F+P"])
+                            spec_choices.setdefault(f"{key} N={n}", {})["specopt"] = {
+                                "w": {k: round(float(x), 4) for k, x in zip(good, w.tolist())},
+                                "distance_from_root": round(length({k: init[k] - root[k] for k in names}), 3)}
+                            continue
+                        arms[name] = finetune(episodes[:n], c["lr"], c["passes"], built[(c["start"], c["step"])])
+                        if c["start"] != "root":  # same start, root's fine-tuning settings: isolates the start
+                            arms[f"{c['start']}+ft(root settings) N={n}"] = finetune(
+                                episodes[:n], base["lr"], base["passes"], built[(c["start"], c["step"])])
                 acc = evaluate(arms, key, "test", args.test_episodes)  # same episodes as the first test
                 rows += [{"dataset": key, "episode": e, **{f"{a}_acc": acc[a][e] for a in arms}}
                          for e in range(args.test_episodes)]
@@ -710,6 +851,20 @@ def main():
                                              stream(args.seed, "bootstrap start", key, start, n))
                     row[f"{start}+ft minus root+ft N={n}"] = diff["mean_pp"]
                     row[f"{start}+ft minus root+ft N={n} ci"] = [round(x, 2) for x in diff["ci95_pp"]]
+                if "specopt" in kinds:
+                    pairs = {  # identical fine-tuning; pass-matched (2); 7 coefficients vs all weights (2)
+                        f"specopt+ft(root settings) minus root+ft N={n}": (f"specopt+ft(root settings) N={n}", f"root+ft N={n}"),
+                        f"specopt+ft minus root+ft(F+P) N={n}": (f"specopt+ft N={n}", f"root+ft(F+P) N={n}"),
+                        f"specopt minus root+ft(F) N={n}": (f"specopt N={n}", f"root+ft(F) N={n}"),
+                        f"specopt minus root+ft N={n}": (f"specopt N={n}", f"root+ft N={n}")}
+                    if "specgrad" in kinds:  # whole methods; and the two starts under identical (root's) fine-tuning
+                        pairs[f"specopt+ft minus specgrad+ft N={n}"] = (f"specopt+ft N={n}", f"specgrad+ft N={n}")
+                        pairs[f"specopt+ft(root settings) minus specgrad+ft(root settings) N={n}"] = (
+                            f"specopt+ft(root settings) N={n}", f"specgrad+ft(root settings) N={n}")
+                    for col, (a, b) in pairs.items():
+                        diff = paired_difference(g[f"{a}_acc"].values, g[f"{b}_acc"].values,
+                                                 stream(args.seed, "bootstrap specopt", key, col))
+                        row[col], row[f"{col} ci"] = diff["mean_pp"], [round(x, 2) for x in diff["ci95_pp"]]
             sreport.append(row)
         sreport = pd.DataFrame(sreport)
         sreport.round(3).to_csv(out / f"report_test_start_ft{st}.csv", index=False)
@@ -723,12 +878,20 @@ def main():
             "near_start_minus_root_start_pp": sreport[sreport["type"] == "near"][deltas].mean().round(3).to_dict(),
             "far_start_minus_root_start_pp": sreport[sreport["type"] == "far"][deltas].mean().round(3).to_dict(),
         }
+        opt_cols = [c for c in sreport.columns if c.startswith("specopt") and " minus " in c and not c.endswith(" ci")
+                    and c not in deltas]
+        if opt_cols:
+            ssummary["specopt_comparisons_pp"] = sreport[opt_cols].mean().round(3).to_dict()
+            ssummary["specopt_comparisons_first_better_datasets"] = {c: int((sreport[c] > 0).sum()) for c in opt_cols}
         save_json(out / f"summary_start_ft{st}.json", ssummary)
         with pd.option_context("display.max_columns", None, "display.width", 250):
             print("\nStart + fine-tune, gain over root (pp):")
             print(sreport[["dataset", "type", "train_classes", *sgains]].sort_values("dataset").round(2).to_string(index=False))
             print("\nBuilt start minus root start (both fine-tuned, pp):")
             print(sreport[["dataset", "type", *deltas]].round(2).to_string(index=False))
+            if opt_cols:
+                print("\nspecopt comparisons (pp; root+ft(F) and root+ft(F+P) are pass-matched):")
+                print(sreport[["dataset", "type", *opt_cols]].round(2).to_string(index=False))
         print("\nSummary (start + fine-tune):", json.dumps(ssummary, indent=2))
         log("Saved to", out)
 
