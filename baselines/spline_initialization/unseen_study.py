@@ -58,6 +58,21 @@ Third phase (embedding formula): the new dataset's starting point is computed fr
 tau and d are chosen per N on the val datasets (one step), then d, learning rate and passes for
 formula + fine-tuning with that tau. Test: formula alone and formula + fine-tuning vs root + fine-tuning.
 
+Diagnostic phase (project; uses information unavailable at deployment, chooses nothing for the methods above):
+does the span of the source specialists' changes contain the update a new dataset needs, when that update is known?
+Each val dataset (--project-datasets val,test adds the test datasets) gets its own reference specialist from the root
+(train classes, checkpoint on val classes). Its change own = specialist - root is projected (L2, all weight tensors)
+onto three spans:
+  good    the good source specialists' raw changes (own-val gain >= --spec-min-gain; the specopt set)
+  all     every source specialist's change
+  random  control: one random direction per good specialist, same norm in every weight tensor
+Arms, all scored on the same episodes of the dataset's test classes:
+  root, own, <span> proj (root + projection), <span> proj scaled (root + c * projection, c from --project-scales
+  chosen on the val classes), good oracle (coefficients on the good span fitted with Adam for the ProtoNet loss on the
+  dataset's train classes, learning rate and passes chosen on the val classes).
+Report: gains over the root, recovery = arm gain / own gain (summarized where the own val gain >= --project-min-gain,
+pooled as summed gains), and the share of own's squared norm each span captures. Per-dataset files go to project/.
+
 Settings (alpha, d, fine-tuning learning rate and passes) are chosen per N on the val datasets
 by mean gain over the root, then applied unchanged to the test datasets.
 
@@ -198,7 +213,8 @@ def main():
     parser.add_argument("--tune-episodes", type=int, default=100, help="Per val dataset per setting")
     parser.add_argument("--test-episodes", type=int, default=200, help="Per test dataset")
     parser.add_argument("--phases", default="onestep,starts,formula",
-                        help="Which parts run after training: onestep, starts (start + fine-tune), formula")
+                        help="Which parts run after training: onestep, starts (start + fine-tune), formula, "
+                             "project (diagnostic)")
     parser.add_argument("--start-kinds", default="root,gradient,mix", help="Starting points in the starts phase")
     parser.add_argument("--specialists", choices=["all", "test"], default="all",
                         help="test = only the reference specialists of the test datasets (no source specialists)")
@@ -226,6 +242,18 @@ def main():
     parser.add_argument("--formula-min-val-gain", type=float, default=2.0,
                         help="A training specialist joins the formula if its own-val gain over step 0 is at least this")
     parser.add_argument("--formula-embed-episodes", type=int, default=50, help="Support sets per training dataset")
+    parser.add_argument("--project-datasets", choices=["val", "val,test"], default="val",
+                        help="project: datasets whose own specialist is projected (test only as an extra look)")
+    parser.add_argument("--project-min-gain", type=float, default=2.0,
+                        help="project: recovery is summarized only where the own specialist's val gain is >= this (pp)")
+    parser.add_argument("--project-scales", default="0.5,1,1.5,2,3",
+                        help="project: step multipliers c of a projection, chosen on the dataset's val classes")
+    parser.add_argument("--project-select-episodes", type=int, default=100,
+                        help="project: val-class episodes for choosing c and the oracle's fitting settings")
+    parser.add_argument("--project-fit-episodes", type=int, default=100,
+                        help="project: train-class episodes per pass for the accuracy oracle")
+    parser.add_argument("--project-fit-passes", default="1,2,5,10", help="project: oracle passes (candidates)")
+    parser.add_argument("--project-fit-lrs", default="1e-2,3e-2", help="project: oracle Adam learning rates")
     args = parser.parse_args()
     args.updates = (args.specialist_updates, args.root_updates)  # index 1 = root (train_model)
     args.every = (args.specialist_validate_every, args.root_validate_every)
@@ -238,7 +266,7 @@ def main():
         raise ValueError(f"--start-kinds must include root and use only {', '.join(all_kinds)}")
     if "formula" in phases and "starts" not in phases:
         raise ValueError("The formula phase needs the starts phase (the root's fine-tuning settings)")
-    needs_source = "onestep" in phases or "formula" in phases or (
+    needs_source = "onestep" in phases or "formula" in phases or "project" in phases or (
         "starts" in phases and bool({"mix", "specgrad", "specrandom", "specopt"} & set(kinds)))
     if needs_source and args.specialists == "test":
         raise ValueError("These phases need the source specialists; use --specialists all")
@@ -263,7 +291,8 @@ def main():
                              "start_steps", "start_alpha", "start_ft_lrs", "start_ft_passes", "formula_weights",
                              "formula_steps", "formula_min_val_gain", "formula_embed_episodes", "phases",
                              "start_kinds", "specialists", "train_set", "starts_tag", "spec_min_gain", "spec_top",
-                             "bank_tag", "bank_min_gain", "bank_top", "opt_lrs", "opt_passes", "opt_regs")}
+                             "bank_tag", "bank_min_gain", "bank_top", "opt_lrs", "opt_passes", "opt_regs")
+                and not k.startswith("project_")}
     if fixed_train is not None:
         settings["train_set"] = sorted(fixed_train)
     settings.update({k: cfg[k] for k in ("query", "outer_lr", "episodes_per_update")})
@@ -317,6 +346,8 @@ def main():
     # ---------------- specialists: source (used) and test (reference only) ----------------
     bank, val_gain = {}, {}
     to_train = (train_keys if args.specialists == "all" else []) + test_keys
+    if "project" in phases:  # reference specialists of the val datasets (project phase only; never used by methods)
+        to_train += val_keys
     for i, key in enumerate(to_train):
         def sampler(step, key=key):
             for j in range(cfg["episodes_per_update"]):
@@ -330,7 +361,7 @@ def main():
             model.train()
             return score
 
-        role = "source" if key in train_keys else "test reference"
+        role = "source" if key in train_keys else "test reference" if key in test_keys else "val reference"
         log(f"Specialist {i + 1}/{len(to_train)}: {key} ({role})")
         saved = train_model(key, net, root, args.specialist_lr, cfg, args, device,
                             out / "specialists" / f"{key}.pt", sampler, validate)
@@ -893,6 +924,160 @@ def main():
                 print("\nspecopt comparisons (pp; root+ft(F) and root+ft(F+P) are pass-matched):")
                 print(sreport[["dataset", "type", *opt_cols]].round(2).to_string(index=False))
         print("\nSummary (start + fine-tune):", json.dumps(ssummary, indent=2))
+        log("Saved to", out)
+
+    if "project" in phases:
+        # ---------------- diagnostic: is the own specialist's change inside the source span? ----------------
+        # Uses the own specialist, which deployment never has. Classes: train = own specialist and oracle fit,
+        # val = own checkpoint, step multiplier c and oracle settings, test = evaluation (identical episodes).
+        p_scales = sorted(set(floats(args.project_scales)) | {1.0})
+        p_passes, p_lrs = floats(args.project_fit_passes, int), floats(args.project_fit_lrs)
+        p_keys = val_keys + (test_keys if args.project_datasets == "val,test" else [])
+        good = [k for k in train_keys if val_gain[k] >= args.spec_min_gain]
+        if not good:
+            raise RuntimeError(f"No source specialist has an own-val gain >= {args.spec_min_gain}")
+        moved = [k for k in train_keys if length({n: bank[k][n] - root[n] for n in names}) > 0]
+        log("project: good source specialists (own-val gain, pp):", {k: round(val_gain[k], 2) for k in good})
+        save_json(out / "settings_project.json", {
+            "datasets": p_keys, "good": good, "all": moved, "spec_min_gain": args.spec_min_gain,
+            "project_min_gain": args.project_min_gain, "scales": p_scales, "fit_passes": p_passes, "fit_lrs": p_lrs,
+            "select_episodes": args.project_select_episodes, "fit_episodes": args.project_fit_episodes,
+            "test_episodes": args.test_episodes}, match=True)
+        p_dir = out / "project"
+        p_dir.mkdir(exist_ok=True)
+
+        def pdot(a, b):
+            return sum((a[n].double() * b[n].double()).sum() for n in names).item()
+
+        delta = {k: {n: bank[k][n] - root[n] for n in names} for k in moved}
+        gen = torch.Generator(device=device)
+        gen.manual_seed(args.seed * 1000 + 7)
+        random_span = []  # one random direction per good specialist, same norm in every weight tensor
+        for k in good:
+            r = {}
+            for n in names:
+                x = torch.randn(root[n].shape, generator=gen, device=device)
+                r[n] = x * (delta[k][n].norm() / x.norm())
+            random_span.append(r)
+        spans = {"good": [delta[k] for k in good], "all": [delta[k] for k in moved], "random": random_span}
+        grams = {s: np.array([[pdot(a, b) for b in d] for a in d]) for s, d in spans.items()}
+        good_D = {n: torch.stack([delta[k][n] for k in good]) for n in names}
+
+        def combine(coef, dirs, c=1.0):
+            return {k: (root[k] + c * sum(float(a) * d[k] for a, d in zip(coef, dirs))) if k in names else root[k]
+                    for k in root}
+
+        def select_score(state, key):
+            with torch.no_grad():
+                return accuracy_on(net, state, album, cfg, key, "val", "project select", args.seed,
+                                   args.project_select_episodes, device)
+
+        def fit_oracle(key, lr):
+            """Coefficients on the good span fitted for accuracy on the dataset's own train classes (only w trained)."""
+            net.load_state_dict(root)
+            net.train()
+            w = torch.zeros(len(good), device=device, requires_grad=True)
+            optimizer = torch.optim.Adam([w], lr=lr)
+            saved = {}
+            for done in range(1, max(p_passes) + 1):
+                rng = stream(args.seed, "project fit", key)  # the same episodes in every pass
+                for _ in range(args.project_fit_episodes):
+                    s, q, _meta = album.episode(key, "train", rng, device)
+                    mixed = {n: root[n] + torch.tensordot(w, good_D[n], dims=1) for n in names}
+                    logits = protonet_logits(functional_call(net, mixed, (torch.cat([s, q]),)), cfg)
+                    optimizer.zero_grad(set_to_none=True)
+                    F.cross_entropy(logits, targets).backward()
+                    optimizer.step()
+                if done in p_passes:
+                    saved[done] = w.detach().clone()
+            net.eval()
+            return saved
+
+        for key in p_keys:
+            csv_path, info_path = p_dir / f"{key}.csv", p_dir / f"{key}.json"
+            if csv_path.is_file() and info_path.is_file():
+                log(f"project: {key} loaded")
+                continue
+            own = {n: bank[key][n] - root[n] for n in names}
+            own_sq = pdot(own, own)
+            info = {"own_val_gain_pp": round(val_gain[key], 3), "own_distance_from_root": round(own_sq ** 0.5, 4),
+                    "select_pct": {"root": select_score(root, key), "own": select_score(bank[key], key)}, "spans": {}}
+            arms = {"root": root, "own": bank[key]}
+            for s, dirs in spans.items():
+                b = np.array([pdot(d, own) for d in dirs])
+                coef = np.linalg.pinv(grams[s]) @ b  # L2 projection of the own change onto the span
+                captured = float(coef @ b) / own_sq if own_sq > 0 else float("nan")
+                scores = {c: select_score(combine(coef, dirs, c), key) for c in p_scales}
+                best_c = max(scores, key=scores.get)
+                arms[f"{s} proj"] = combine(coef, dirs, 1.0)
+                arms[f"{s} proj scaled"] = combine(coef, dirs, best_c)
+                info["spans"][s] = {"size": len(dirs), "captured_norm_sq": round(captured, 4),
+                                    "residual_norm_sq": round(1 - captured, 4),
+                                    "cos_to_own": round(max(captured, 0.0) ** 0.5, 4),
+                                    "chosen_scale": best_c, "select_pct_by_scale": {str(c): round(v, 3) for c, v in scores.items()},
+                                    **({"coefficients": dict(zip(good, np.round(coef, 4).tolist()))} if s == "good" else {})}
+            # accuracy oracle on the good span: fitted on train classes, settings chosen on val classes
+            best = None
+            for lr in p_lrs:
+                for fp, w in fit_oracle(key, lr).items():
+                    score = select_score(combine(w.tolist(), spans["good"]), key)
+                    if best is None or score > best[0]:
+                        best = (score, lr, fp, w)
+            arms["good oracle"] = combine(best[3].tolist(), spans["good"])
+            info["oracle"] = {"lr": best[1], "passes": best[2], "select_pct": round(best[0], 3),
+                              "coefficients": dict(zip(good, np.round(best[3].cpu().numpy(), 4).tolist())),
+                              "distance_from_root": round(length({n: arms["good oracle"][n] - root[n] for n in names}), 4)}
+            acc = evaluate(arms, key, "project", args.test_episodes)
+            pd.DataFrame({f"{a}_acc": v for a, v in acc.items()}).rename_axis("episode").to_csv(csv_path)
+            save_json(info_path, info)
+            del arms
+            log(f"project: {key} done (own val gain {val_gain[key]:+.2f} pp, good span captures "
+                f"{info['spans']['good']['captured_norm_sq']:.3f} of the own change)")
+
+        # ---------------- report ----------------
+        p_arms = ["own", "good proj", "good proj scaled", "good oracle", "all proj", "all proj scaled",
+                  "random proj", "random proj scaled"]
+        prows = []
+        for key in p_keys:
+            g = pd.read_csv(p_dir / f"{key}.csv")
+            info = json.loads((p_dir / f"{key}.json").read_text())
+            row = {"dataset": key, "role": "val" if key in val_keys else "test", "type": split["type"][key],
+                   "own_val_gain": info["own_val_gain_pp"], "eligible": info["own_val_gain_pp"] >= args.project_min_gain,
+                   "root_pct": g["root_acc"].mean()}
+            for a in p_arms:
+                diff = paired_difference(g[f"{a}_acc"].values, g["root_acc"].values, stream(args.seed, "bootstrap project", key, a))
+                row[f"{a} gain"], row[f"{a} ci"] = diff["mean_pp"], [round(x, 2) for x in diff["ci95_pp"]]
+            for a in p_arms[1:]:
+                row[f"{a} recovery"] = row[f"{a} gain"] / row["own gain"] if row["own gain"] > 0 else float("nan")
+            for s in spans:
+                row[f"{s} captured"] = info["spans"][s]["captured_norm_sq"]
+                row[f"{s} scale"] = info["spans"][s]["chosen_scale"]
+            prows.append(row)
+        preport = pd.DataFrame(prows)
+        preport.round(4).to_csv(out / "report_project.csv", index=False)
+        elig = preport[preport["eligible"]]
+        gain_cols = [f"{a} gain" for a in p_arms]
+        psummary = {
+            "datasets": p_keys, "good": good,
+            "eligible": elig["dataset"].tolist(),
+            "mean_gain_pp_all": preport[gain_cols].mean().round(3).to_dict(),
+            "mean_gain_pp_eligible": elig[gain_cols].mean().round(3).to_dict(),
+            # ratio of summed gains: stabler than the mean of per-dataset ratios
+            "recovery_pooled_eligible": {a: round(float(elig[f"{a} gain"].sum() / elig["own gain"].sum()), 3)
+                                         if len(elig) and elig["own gain"].sum() > 0 else None for a in p_arms[1:]},
+            "recovery_median_eligible": {a: round(float(elig[f"{a} recovery"].median()), 3) if len(elig) else None
+                                         for a in p_arms[1:]},
+            "captured_norm_sq_mean": {s: round(float(preport[f"{s} captured"].mean()), 4) for s in spans},
+        }
+        save_json(out / "summary_project.json", psummary)
+        with pd.option_context("display.max_columns", None, "display.width", 250):
+            print("\nProjection diagnostic, gain over root on test classes (pp):")
+            print(preport[["dataset", "role", "type", "own_val_gain", "eligible", "root_pct", *gain_cols]]
+                  .round(2).to_string(index=False))
+            print("\nRecovery (arm gain / own gain) and share of the own change's squared norm inside each span:")
+            print(preport[["dataset", *[f"{a} recovery" for a in p_arms[1:]], *[f"{s} captured" for s in spans]]]
+                  .round(3).to_string(index=False))
+        print("\nSummary (project):", json.dumps(psummary, indent=2))
         log("Saved to", out)
 
     if "formula" in phases:
