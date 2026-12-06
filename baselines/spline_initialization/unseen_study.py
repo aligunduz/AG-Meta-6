@@ -45,6 +45,9 @@ Second phase (starting points for fine-tuning): the same plain fine-tuning, but 
               Fitted coefficients and the distance from the root go to spec_choices_start_ft*.json.
 Start step d, learning rate and passes are chosen per N and per start on the val datasets, then
 applied unchanged to the test datasets. This asks whether the built point is a better start than the root.
+--start-root <model.pt> (with --phases starts, a --starts-tag and kinds root,gradient) runs this phase from other
+weights, e.g. the continued root of learned_init.py: root, root+ft and the gains then refer to those weights, so
+"gradient+ft minus root+ft" asks whether a dataset-specific step adds anything on top of extra source training.
 --starts-tag <name> runs this phase with another grid (e.g. larger steps d, gentler fine-tuning) into files
 named *_start_ft_<name>.*, leaving the earlier results (and selected_start_ft.json, which learned_init.py
 reads for root+ft) untouched.
@@ -236,6 +239,9 @@ def main():
     parser.add_argument("--start-ft-passes", default="5,10", help="Fine-tuning passes (all starts)")
     parser.add_argument("--starts-tag", default="",
                         help="Name for a new starts-phase setting (other grid); its files get _<tag>, earlier ones stay")
+    parser.add_argument("--start-root", type=Path, default=None,
+                        help="starts phase only: use these weights in place of the root (e.g. the continued root, "
+                             "learned_init_continued_r8*/model.pt). Needs --starts-tag; start kinds root and gradient only")
     parser.add_argument("--formula-weights", default="0.02,0.05,0.1,0.3,knn3,uniform",
                         help="Softmax temperatures tau, plus knn3 and uniform")
     parser.add_argument("--formula-steps", default="2,5,8,12", help="Step sizes of the formula start")
@@ -269,6 +275,9 @@ def main():
         raise ValueError("The formula phase needs the starts phase (the root's fine-tuning settings)")
     needs_source = "onestep" in phases or "formula" in phases or "project" in phases or (
         "starts" in phases and bool({"mix", "specgrad", "specrandom", "specopt"} & set(kinds)))
+    if args.start_root is not None and (not args.starts_tag or not set(kinds) <= {"root", "gradient"}
+                                        or phases != ["starts"]):
+        raise ValueError("--start-root needs --phases starts, --starts-tag and --start-kinds root or root,gradient")
     if needs_source and args.specialists == "test":
         raise ValueError("These phases need the source specialists; use --specialists all")
     ft_lrs, ft_passes = floats(args.ft_lrs), floats(args.ft_passes, int)
@@ -292,7 +301,7 @@ def main():
                              "start_steps", "start_alpha", "start_ft_lrs", "start_ft_passes", "formula_weights",
                              "formula_steps", "formula_min_val_gain", "formula_embed_episodes", "phases",
                              "start_kinds", "specialists", "train_set", "starts_tag", "spec_min_gain", "spec_top",
-                             "bank_tag", "bank_min_gain", "bank_top", "opt_lrs", "opt_passes", "opt_regs")
+                             "bank_tag", "bank_min_gain", "bank_top", "opt_lrs", "opt_passes", "opt_regs", "start_root")
                 and not k.startswith("project_")}
     if fixed_train is not None:
         settings["train_set"] = sorted(fixed_train)
@@ -538,6 +547,20 @@ def main():
 
     if "starts" in phases:
         # ---------------- second phase: built points as starting points for fine-tuning ----------------
+        if args.start_root is not None:
+            # Replace the root for this phase only: every start, root+ft and the gains are then relative to it.
+            saved = torch.load(args.start_root, map_location=device, weights_only=True)
+            state = saved.get("model", saved)
+            if all(k.startswith("w.") for k in state):  # learned_init.py ContinuedRoot: w.<i> in the root's key order
+                keys_in_order = list(root)
+                if len(state) != len(keys_in_order):
+                    raise ValueError(f"{args.start_root}: {len(state)} tensors, the root has {len(keys_in_order)}")
+                state = {keys_in_order[int(k[2:])]: v for k, v in state.items()}
+            if set(state) != set(root) or any(state[k].shape != root[k].shape for k in root):
+                raise ValueError(f"{args.start_root} does not match the root's weights")
+            dist = length({n: state[n] - root[n] for n in names})
+            root = {k: v.detach().clone() for k, v in state.items()}
+            log(f"Starts phase uses {args.start_root} as the root (distance from the original root {dist:.3f})")
         start_steps = floats(args.start_steps)
         start_lrs, start_passes = floats(args.start_ft_lrs), floats(args.start_ft_passes, int)
         opt_lrs, opt_passes, opt_regs = floats(args.opt_lrs), floats(args.opt_passes, int), floats(args.opt_regs)
@@ -708,7 +731,8 @@ def main():
                                                  **({"bank_tag": args.bank_tag, "bank_min_gain": args.bank_min_gain,
                                                      "bank_top": args.bank_top} if bank_kinds else {}),
                                                  **({"opt_lrs": opt_lrs, "opt_passes": opt_passes, "opt_regs": opt_regs}
-                                                    if "specopt" in kinds else {})},
+                                                    if "specopt" in kinds else {}),
+                                                 **({"start_root": str(args.start_root)} if args.start_root else {})},
                   match=True)
         sgrid_csv = out / f"val_grid_start_ft{st}.csv"
         if sgrid_csv.is_file():
