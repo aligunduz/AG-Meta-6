@@ -60,7 +60,7 @@ formula + fine-tuning with that tau. Test: formula alone and formula + fine-tuni
 
 Diagnostic phase (project; uses information unavailable at deployment, chooses nothing for the methods above):
 does the span of the source specialists' changes contain the update a new dataset needs, when that update is known?
-Each val dataset (--project-datasets val,test adds the test datasets) gets its own reference specialist from the root
+Each val dataset (--project-datasets test or val,test: the test datasets instead or as well) gets its own reference specialist from the root
 (train classes, checkpoint on val classes). Its change own = specialist - root is projected (L2, all weight tensors)
 onto three spans:
   good    the good source specialists' raw changes (own-val gain >= --spec-min-gain; the specopt set)
@@ -242,8 +242,9 @@ def main():
     parser.add_argument("--formula-min-val-gain", type=float, default=2.0,
                         help="A training specialist joins the formula if its own-val gain over step 0 is at least this")
     parser.add_argument("--formula-embed-episodes", type=int, default=50, help="Support sets per training dataset")
-    parser.add_argument("--project-datasets", choices=["val", "val,test"], default="val",
-                        help="project: datasets whose own specialist is projected (test only as an extra look)")
+    parser.add_argument("--project-datasets", choices=["val", "test", "val,test"], default="val",
+                        help="project: datasets whose own specialist is projected (test: only as a look; no val "
+                             "specialists are trained)")
     parser.add_argument("--project-min-gain", type=float, default=2.0,
                         help="project: recovery is summarized only where the own specialist's val gain is >= this (pp)")
     parser.add_argument("--project-scales", default="0.5,1,1.5,2,3",
@@ -346,8 +347,8 @@ def main():
     # ---------------- specialists: source (used) and test (reference only) ----------------
     bank, val_gain = {}, {}
     to_train = (train_keys if args.specialists == "all" else []) + test_keys
-    if "project" in phases:  # reference specialists of the val datasets (project phase only; never used by methods)
-        to_train += val_keys
+    if "project" in phases and "val" in args.project_datasets.split(","):
+        to_train += val_keys  # reference specialists of the val datasets (project phase only; never used by methods)
     for i, key in enumerate(to_train):
         def sampler(step, key=key):
             for j in range(cfg["episodes_per_update"]):
@@ -932,7 +933,8 @@ def main():
         # val = own checkpoint, step multiplier c and oracle settings, test = evaluation (identical episodes).
         p_scales = sorted(set(floats(args.project_scales)) | {1.0})
         p_passes, p_lrs = floats(args.project_fit_passes, int), floats(args.project_fit_lrs)
-        p_keys = val_keys + (test_keys if args.project_datasets == "val,test" else [])
+        p_sets = args.project_datasets.split(",")
+        p_keys = (val_keys if "val" in p_sets else []) + (test_keys if "test" in p_sets else [])
         good = [k for k in train_keys if val_gain[k] >= args.spec_min_gain]
         if not good:
             raise RuntimeError(f"No source specialist has an own-val gain >= {args.spec_min_gain}")
