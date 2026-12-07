@@ -44,6 +44,10 @@ Phase "pilot" (run first, ~50 points): each point's mini-specialist is trained t
 
 The check also uses a baseline input, "dataset mix": only the share of each source dataset among a
 point's classes. If it predicts as well as the embedding, the embedding just recognizes the mix.
+--task2vec [<tag>] adds each point's Task2Vec (Fisher) vector as an input (point_task2vec.py, folder
+task2vec[_<tag>] of the bank; --task2vec-n picks N, default the largest saved). It is used through the Task2Vec
+distance: kNN by that distance, kernel ridge with an RBF kernel on it (median bandwidth, as for the others).
+Results then go to check[_mingain<X>]_task2vec[_<tag>].json, so earlier check files stay.
 
 Results go to <study>/point_bank[_<tag>]/.
 """
@@ -346,6 +350,23 @@ def pilot_report(args, out):
     log("Saved to", out)
 
 
+def task2vec_sqdist(Fp):
+    """Squared Task2Vec distances between all rows of Fp (cosine of a/(a+b) and b/(a+b)), chunked."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    X = torch.as_tensor(Fp, dtype=torch.float32, device=device)
+    P = len(X)
+    chunk = max(1, int(5e7 // (P * X.shape[1])))
+    D = torch.empty(P, P)
+    for s in range(0, P, chunk):
+        a, b = X[s:s + chunk, None, :], X[None, :, :]
+        total = a + b + 1e-12
+        an, bn = a / total, b / total
+        D[s:s + chunk] = (1 - (an * bn).sum(-1) / (an.norm(dim=-1) * bn.norm(dim=-1) + 1e-12)).cpu()
+    D = ((D + D.T) / 2).clamp_min(0).double().numpy()
+    np.fill_diagonal(D, 0)
+    return D ** 2
+
+
 def check(args, out):
     shards = sorted(p for p in out.glob("points_*.npz") if not p.name.endswith(".tmp.npz")
                     and p.with_suffix(".json").is_file())
@@ -374,6 +395,22 @@ def check(args, out):
               "dataset mix": mixes(metas)}  # baseline: only which source datasets the classes come from
     if has_adam:
         inputs["Adam gradient"] = targets["Adam gradient, all weights"]
+    if args.task2vec is not None:
+        t2v_dir = out / ("task2vec" + (f"_{args.task2vec}" if args.task2vec else ""))
+        files = [t2v_dir / p.name.replace("points_", "task2vec_") for p in shards]
+        missing = [f.name for f in files if not f.is_file()]
+        if missing:
+            raise FileNotFoundError(f"Task2Vec missing for {len(missing)} shards in {t2v_dir} (first: {missing[0]})")
+        tv = [np.load(f) for f in files]
+        if not np.array_equal(np.concatenate([t["point"] for t in tv]), [m["point"] for m in metas]):
+            raise ValueError("Task2Vec points do not match the bank's points")
+        saved_ns = [int(n) for n in tv[0]["Ns"]]
+        t2v_n = args.task2vec_n or max(saved_ns)
+        if t2v_n not in saved_ns:
+            raise ValueError(f"--task2vec-n {t2v_n} not saved; available: {saved_ns}")
+        Fp = np.concatenate([t["fisher"][:, saved_ns.index(t2v_n)] for t in tv]).astype(np.float64)
+        log(f"Task2Vec input: N = {t2v_n} episodes per point; computing {P} x {P} Task2Vec distances")
+        inputs[f"task2vec N={t2v_n}"] = {"sqdist": task2vec_sqdist(Fp)}
     folds = sorted(set(fold.tolist()))
     lambdas = [1e-3, 1e-2, 1e-1, 1.0, 10.0]
 
@@ -382,6 +419,15 @@ def check(args, out):
 
     def prepare(X, a, b):
         """Standardize on a, RBF kernel (median bandwidth), eigendecomposition for fast ridge solves."""
+        if isinstance(X, dict):  # precomputed squared distances (Task2Vec): same kernel and kNN on them
+            ia, ib = np.flatnonzero(a), np.flatnonzero(b)
+            Daa, Dba = X["sqdist"][np.ix_(ia, ia)], X["sqdist"][np.ix_(ib, ia)]
+            sub = stream(args.seed, "bandwidth").choice(len(ia), min(len(ia), 500), replace=False)
+            d = Daa[np.ix_(sub, sub)]
+            gamma = 1.0 / np.median(d[d > 0])
+            w, V = np.linalg.eigh(np.exp(-gamma * Daa))
+            return {"a": a, "b": b, "w": w, "V": V, "KV": np.exp(-gamma * Dba) @ V,
+                    "nearest": np.argsort(Dba, axis=1)[:, :10]}
         mu, sd = X[a].mean(0), X[a].std(0) + 1e-8
         Xa, Xb = (X[a] - mu) / sd, (X[b] - mu) / sd
         sub = Xa[stream(args.seed, "bandwidth").choice(len(Xa), min(len(Xa), 500), replace=False)]
@@ -449,7 +495,10 @@ def check(args, out):
         n = acc.pop("n")
         report["prediction"].append({"held_out": subset, "target": tname, "input": iname, "n": n,
                                      **{m: round(v / n, 3) for m, v in acc.items()}})
-    name = "check.json" if args.min_gain is None else f"check_mingain{args.min_gain:g}.json"
+    name = "check" + ("" if args.min_gain is None else f"_mingain{args.min_gain:g}")
+    if args.task2vec is not None:
+        name += "_task2vec" + (f"_{args.task2vec}" if args.task2vec else "")
+    name += ".json"
     save_json(out / name, report)
 
     s = report["specialists"]
@@ -506,6 +555,10 @@ def main():
     parser.add_argument("--tag", default="")
     parser.add_argument("--min-gain", type=float, default=None,
                         help="Check only: learn only from points whose mini-specialist gained at least this (pp)")
+    parser.add_argument("--task2vec", nargs="?", const="", default=None,
+                        help="Check only: add the points' Task2Vec vectors (point_task2vec.py) as an input; "
+                             "optional value: that run's --tag")
+    parser.add_argument("--task2vec-n", type=int, default=None, help="Check only: N of the Task2Vec vectors")
     args = parser.parse_args()
 
     study = args.study
