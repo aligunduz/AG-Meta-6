@@ -31,6 +31,12 @@ Fine-tuning settings default to the root's choice in <study>/selected_start_ft.j
 with --ft-from, e.g. the continued root's selected_start_ft_<tag>.json), or --ft-lr / --ft-passes. Those settings
 were chosen on the val datasets' "tune" episodes, so the evaluation here uses its own stream ("transfer eval").
 
+--targets train runs the same table on the 16 training datasets (roadmap Phase 3, to form group anchors): support
+episodes from each target's val classes, evaluation on its test classes. Neither the root nor any specialist trained on
+those classes (val classes only chose the root's and the specialists' checkpoints). A specialist on its own dataset (the diagonal)
+is shown in table.csv and table_draws.csv but left out of every choice, mean and win. Support draws use their own
+stream ("transfer support"). Results go to <study>/transfer_table_train[_<tag>]/.
+
 The run is resumable (one file per dataset and draw). Once every file exists, a rerun only rebuilds the report,
 so --reference can be changed without new training.
 
@@ -78,30 +84,35 @@ def moved(state, root):
 
 
 def choose(G):
-    """G: datasets x starts mean gains -> (per-dataset winners, best fixed start)."""
-    return G.argmax(1), int(G.mean(0).argmax())
+    """G: datasets x starts mean gains (NaN = not eligible) -> (per-dataset winners, best fixed start)."""
+    return np.nanargmax(G, 1), int(np.nanargmax(np.nanmean(G, 0)))
 
 
 def advantage(G_choose, G_score):
     """Per-dataset choice minus the best fixed start, both chosen on G_choose and scored on G_score (pp)."""
     per, fixed = choose(G_choose)
     rows = np.arange(len(per))
-    return float((G_score[rows, per] - G_score[:, fixed]).mean())
+    return float(np.nanmean(G_score[rows, per] - G_score[:, fixed]))
 
 
 def hindsight(G):
-    return float(G.max(1).mean() - G.mean(0).max())
+    return float(np.nanmax(G, 1).mean() - np.nanmax(np.nanmean(G, 0)))
 
 
-def report(out, val_keys, names, draws, reference, seed):
-    """Builds every table from the episode files (CPU only)."""
+def report(out, val_keys, names, draws, reference, seed, mask_own=False):
+    """Builds every table from the episode files (CPU only). mask_own: a start named like the target is not eligible."""
     if reference not in names:
         raise ValueError(f"--reference {reference!r} is not a start; starts: {names}")
     data = {(k, r): pd.read_csv(out / "episodes" / f"{k}_draw{r}.csv") for k in val_keys for r in range(draws)}
     E = len(data[(val_keys[0], 0)])
     acc = np.stack([np.stack([np.stack([data[(k, r)][f"{s}+ft"].values for s in names]) for k in val_keys])
                     for r in range(draws)])                                   # draws x datasets x starts x episodes
-    gain = acc - acc[:, :, [names.index(reference)]]                         # G per episode
+    gain_full = acc - acc[:, :, [names.index(reference)]]                    # G per episode
+    gain = gain_full.copy()
+    if mask_own:
+        for j, key in enumerate(val_keys):
+            if key in names:
+                gain[:, j, names.index(key)] = np.nan
     gain_root = acc - acc[:, :, [names.index("root")]]
     half = E // 2
     first, second = slice(0, half), slice(half, 2 * half)
@@ -110,8 +121,8 @@ def report(out, val_keys, names, draws, reference, seed):
     # ---------------- tables ----------------
     G_bar = mean(gain).mean(0)                                                # datasets x starts, mean over draws
     per_bar, fixed_bar = choose(G_bar)
-    table = pd.DataFrame(G_bar.T, index=names, columns=val_keys)
-    table["mean"] = G_bar.mean(0)
+    table = pd.DataFrame(mean(gain_full).mean(0).T, index=names, columns=val_keys)
+    table["mean"] = np.nanmean(G_bar, 0)
     table["wins"] = [int((per_bar == i).sum()) for i in range(len(names))]
     table.index.name = "start"
     table.round(3).to_csv(out / "table.csv")
@@ -120,7 +131,7 @@ def report(out, val_keys, names, draws, reference, seed):
     for j, key in enumerate(val_keys):
         for i, s in enumerate(names):
             for r in list(range(draws)) + ["mean"]:
-                g = gain[:, j, i].mean(0) if r == "mean" else gain[r, j, i]
+                g = gain_full[:, j, i].mean(0) if r == "mean" else gain_full[r, j, i]
                 g_root = gain_root[:, j, i].mean(0) if r == "mean" else gain_root[r, j, i]
                 ci = paired_difference(g, np.zeros_like(g), stream(seed, "bootstrap transfer", key, s, str(r)))["ci95_pp"]
                 rows.append({"start": s, "dataset": key, "draw": r, "gain_pp": float(g.mean()),
@@ -140,7 +151,7 @@ def report(out, val_keys, names, draws, reference, seed):
         row = {"dataset": key, "reference_ft_pct": float(acc[:, j, names.index(reference)].mean()),
                "winner_mean": names[per_bar[j]], "winner_gain_pp": float(G_bar[j, per_bar[j]]),
                "best_fixed_gain_pp": float(G_bar[j, fixed_bar])}
-        row.update({f"winner_draw{r}": names[int(G_draw[r, j].argmax())] for r in range(draws)})
+        row.update({f"winner_draw{r}": names[int(np.nanargmax(G_draw[r, j]))] for r in range(draws)})
         winners.append(row)
     pd.DataFrame(winners).round(3).to_csv(out / "winners.csv", index=False)
 
@@ -151,11 +162,12 @@ def report(out, val_keys, names, draws, reference, seed):
     a_strict = float(np.mean([(advantage(mean(gain[r], first), mean(gain[t], second))
                                + advantage(mean(gain[r], second), mean(gain[t], first))) / 2
                               for r, t in pairs])) if pairs else None
-    same = [float(np.mean([G_draw[r, j].argmax() == G_draw[t, j].argmax() for r, t in pairs]))
+    same = [float(np.mean([np.nanargmax(G_draw[r, j]) == np.nanargmax(G_draw[t, j]) for r, t in pairs]))
             for j in range(len(val_keys))] if pairs else []
     selection = {
         "reference": reference, "starts": names, "datasets": val_keys, "draws": draws, "eval_episodes": E,
-        "best_fixed_start": names[fixed_bar], "best_fixed_mean_gain_pp": float(G_bar[:, fixed_bar].mean()),
+        "best_fixed_start": names[fixed_bar], "best_fixed_mean_gain_pp": float(np.nanmean(G_bar[:, fixed_bar])),
+        "own_dataset_left_out": mask_own,
         "hindsight_gain_pp": hindsight(G_bar),
         "hindsight_gain_pp_per_draw": [hindsight(G_draw[r]) for r in range(draws)],
         "advantage_halves_pp": a_halves, "advantage_draws_pp": a_draws, "advantage_strict_pp": a_strict,
@@ -166,7 +178,7 @@ def report(out, val_keys, names, draws, reference, seed):
 
     with pd.option_context("display.width", 250, "display.max_columns", None):
         print(f"\nG = gain over {reference}+ft (pp), mean over {draws} draws of the support episodes, "
-              f"{E} paired evaluation episodes per dataset:")
+              f"{E} paired evaluation episodes per dataset" + (" (own dataset shown, not in mean/wins)" if mask_own else "") + ":")
         print(table.round(2).to_string())
         print("\nWinner per dataset (per draw and for the mean over draws):")
         print(pd.DataFrame(winners).round(2).to_string(index=False))
@@ -201,6 +213,8 @@ def main():
     parser.add_argument("--ft-lr", type=float, default=None, help="Overrides the learning rate of --ft-from")
     parser.add_argument("--ft-passes", type=int, default=None, help="Overrides the passes of --ft-from")
     parser.add_argument("--reference", default="continued", help="Start whose +ft is G = 0 (continued, root or a dataset)")
+    parser.add_argument("--targets", choices=["val", "train"], default="val",
+                        help="val: the 6 unseen val datasets (Phase 1); train: the 16 training datasets (Phase 3)")
     parser.add_argument("--tag", default="", help="Folder suffix, e.g. for another N or other fine-tuning settings")
     args = parser.parse_args()
 
@@ -208,8 +222,10 @@ def main():
     settings = json.loads((study / "settings.json").read_text())
     split = json.loads((study / "split.json").read_text())
     classes = json.loads((study / "class_split.json").read_text())
-    seed, val_keys, train_keys = settings["seed"], split["val"], split["train"]
-    out = study / ("transfer_table" + (f"_{args.tag}" if args.tag else ""))
+    seed, train_keys = settings["seed"], split["train"]
+    val_keys = split[args.targets]  # the target datasets
+    on_train = args.targets == "train"
+    out = study / ("transfer_table" + ("_train" if on_train else "") + (f"_{args.tag}" if args.tag else ""))
     (out / "episodes").mkdir(parents=True, exist_ok=True)
     files = [out / "episodes" / f"{k}_draw{r}.csv" for k in val_keys for r in range(args.draws)]
 
@@ -218,7 +234,7 @@ def main():
         if (saved["n"], saved["draws"], saved["eval_episodes"]) != (args.n, args.draws, args.eval_episodes):
             raise ValueError(f"{out} holds a run with other settings: {saved}")
         log("All episode files exist: report only")
-        report(out, val_keys, saved["starts"], args.draws, args.reference, seed)
+        report(out, val_keys, saved["starts"], args.draws, args.reference, seed, on_train)
         return
 
     if args.ft_lr is None or args.ft_passes is None:
@@ -251,11 +267,12 @@ def main():
     log(f"Starts: {len(names) - 2} source specialists that moved, root, continued root; "
         f"left out (step 0): {step0}")
     log(f"Fine-tuning: N = {args.n} support episodes, Adam lr {lr}, {passes} passes; {args.draws} draws; "
-        f"{args.eval_episodes} evaluation episodes per val dataset {val_keys}")
+        f"{args.eval_episodes} evaluation episodes per {args.targets} dataset {val_keys}")
     save_json(out / "settings.json", {"n": args.n, "draws": args.draws, "eval_episodes": args.eval_episodes,
                                       "lr": lr, "passes": passes, "continued": str(args.continued),
                                       "starts": names, "step0": step0, "seed": seed, "shot": settings["shot"],
-                                      "query": settings["query"]}, match=True)
+                                      "query": settings["query"],
+                                      **({"targets": "train", "support_classes": "val"} if on_train else {})}, match=True)
 
     cfg = json.loads(args.config.read_text())
     cfg["shot"] = settings["shot"]
@@ -269,7 +286,10 @@ def main():
     net = new_encoder(device)
     cfg_one = {**cfg, "episodes_per_update": 1}
 
-    def support(key, r):  # draw 0 = unseen_study.py's support(key, N); draw r > 0 = task2vec_study.py's repeat r
+    def support(key, r):
+        if on_train:  # the training datasets' val classes, which no model trained on
+            return [album.episode(key, "val", stream(seed, "transfer support", key, r), device) for _ in range(args.n)]
+        # draw 0 = unseen_study.py's support(key, N); draw r > 0 = task2vec_study.py's repeat r
         rng = stream(seed, "support", key) if r == 0 else stream(seed, "task2vec repeat", key, r)
         return [album.episode(key, "train", rng, device) for _ in range(args.n)]
 
@@ -312,7 +332,7 @@ def main():
                 f"{acc[f'{best}+ft'].mean() - ref:+.2f} pp")
             del arms, episodes
 
-    report(out, val_keys, names, args.draws, args.reference, seed)
+    report(out, val_keys, names, args.draws, args.reference, seed, on_train)
 
 
 if __name__ == "__main__":
