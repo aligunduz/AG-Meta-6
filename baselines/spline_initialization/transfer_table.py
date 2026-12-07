@@ -34,8 +34,13 @@ were chosen on the val datasets' "tune" episodes, so the evaluation here uses it
 --targets train runs the same table on the 16 training datasets (roadmap Phase 3, to form group anchors): support
 episodes from each target's val classes, evaluation on its test classes. Neither the root nor any specialist trained on
 those classes (val classes only chose the root's and the specialists' checkpoints). A specialist on its own dataset (the diagonal)
-is shown in table.csv and table_draws.csv but left out of every choice, mean and win. Support draws use their own
-stream ("transfer support"). Results go to <study>/transfer_table_train[_<tag>]/.
+is shown in table.csv and table_draws.csv but left out of every choice, mean and win. The continued root is left out
+the same way: learned_init.py trained it on the training datasets' test classes, the classes scored here. The reference
+is then the root (default; --reference continued is refused). Support draws use their own stream ("transfer support"). Results go to <study>/transfer_table_train[_<tag>]/.
+
+--only-specialists SPT,TEX_ALOT keeps only those source specialists; --extra-starts adds other checkpoints as starts,
+e.g. SPT_ce=ce_models/SPT.pt,all_ce=ce_models/all.pt (paths relative to --study, or absolute; ce_train.py's format).
+Use a --tag for such runs, so earlier results stay.
 
 The run is resumable (one file per dataset and draw). Once every file exists, a rerun only rebuilds the report,
 so --reference can be changed without new training.
@@ -109,10 +114,12 @@ def report(out, val_keys, names, draws, reference, seed, mask_own=False):
                     for r in range(draws)])                                   # draws x datasets x starts x episodes
     gain_full = acc - acc[:, :, [names.index(reference)]]                    # G per episode
     gain = gain_full.copy()
-    if mask_own:
+    if mask_own:  # training-dataset targets: own specialist and the continued root (trained on these classes) left out
         for j, key in enumerate(val_keys):
             if key in names:
                 gain[:, j, names.index(key)] = np.nan
+        if "continued" in names:
+            gain[:, :, names.index("continued")] = np.nan
     gain_root = acc - acc[:, :, [names.index("root")]]
     half = E // 2
     first, second = slice(0, half), slice(half, 2 * half)
@@ -167,7 +174,7 @@ def report(out, val_keys, names, draws, reference, seed, mask_own=False):
     selection = {
         "reference": reference, "starts": names, "datasets": val_keys, "draws": draws, "eval_episodes": E,
         "best_fixed_start": names[fixed_bar], "best_fixed_mean_gain_pp": float(np.nanmean(G_bar[:, fixed_bar])),
-        "own_dataset_left_out": mask_own,
+        "own_dataset_and_continued_left_out": mask_own,
         "hindsight_gain_pp": hindsight(G_bar),
         "hindsight_gain_pp_per_draw": [hindsight(G_draw[r]) for r in range(draws)],
         "advantage_halves_pp": a_halves, "advantage_draws_pp": a_draws, "advantage_strict_pp": a_strict,
@@ -178,7 +185,7 @@ def report(out, val_keys, names, draws, reference, seed, mask_own=False):
 
     with pd.option_context("display.width", 250, "display.max_columns", None):
         print(f"\nG = gain over {reference}+ft (pp), mean over {draws} draws of the support episodes, "
-              f"{E} paired evaluation episodes per dataset" + (" (own dataset shown, not in mean/wins)" if mask_own else "") + ":")
+              f"{E} paired evaluation episodes per dataset" + (" (own dataset and continued root shown, not in mean/wins)" if mask_own else "") + ":")
         print(table.round(2).to_string())
         print("\nWinner per dataset (per draw and for the mean over draws):")
         print(pd.DataFrame(winners).round(2).to_string(index=False))
@@ -212,7 +219,13 @@ def main():
                         help="File in --study with the fine-tuning settings (key 'root+ft N=<N>')")
     parser.add_argument("--ft-lr", type=float, default=None, help="Overrides the learning rate of --ft-from")
     parser.add_argument("--ft-passes", type=int, default=None, help="Overrides the passes of --ft-from")
-    parser.add_argument("--reference", default="continued", help="Start whose +ft is G = 0 (continued, root or a dataset)")
+    parser.add_argument("--reference", default=None,
+                        help="Start whose +ft is G = 0 (continued, root or a dataset); default continued (val targets), "
+                             "root (train targets)")
+    parser.add_argument("--only-specialists", default=None,
+                        help="Comma-separated source specialists to keep (default: every one that moved)")
+    parser.add_argument("--extra-starts", default=None,
+                        help="name=path,... extra starts (paths relative to --study or absolute)")
     parser.add_argument("--targets", choices=["val", "train"], default="val",
                         help="val: the 6 unseen val datasets (Phase 1); train: the 16 training datasets (Phase 3)")
     parser.add_argument("--tag", default="", help="Folder suffix, e.g. for another N or other fine-tuning settings")
@@ -226,6 +239,10 @@ def main():
     val_keys = split[args.targets]  # the target datasets
     on_train = args.targets == "train"
     out = study / ("transfer_table" + ("_train" if on_train else "") + (f"_{args.tag}" if args.tag else ""))
+    if args.reference is None:
+        args.reference = "root" if on_train else "continued"
+    if on_train and args.reference == "continued":
+        raise ValueError("The continued root trained on the training datasets' test classes: use another --reference")
     (out / "episodes").mkdir(parents=True, exist_ok=True)
     files = [out / "episodes" / f"{k}_draw{r}.csv" for k in val_keys for r in range(args.draws)]
 
@@ -250,7 +267,10 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     root = torch.load(study / "root.pt", map_location=device, weights_only=True)["model"]
     starts, step0 = {}, []
-    for k in sorted(train_keys):
+    keep = None if args.only_specialists is None else [k.strip() for k in args.only_specialists.split(",")]
+    if keep is not None and not set(keep) <= set(train_keys):
+        raise ValueError(f"--only-specialists must be training datasets: {sorted(set(keep) - set(train_keys))}")
+    for k in sorted(train_keys if keep is None else keep):
         state = load_start(study / "specialists" / f"{k}.pt", root, device)
         if moved(state, root):
             starts[k] = state
@@ -261,10 +281,22 @@ def main():
         raise ValueError("A dataset is named 'root' or 'continued'")
     starts["root"] = root
     starts["continued"] = load_start(args.continued, root, device)
+    extra = {}
+    for item in (args.extra_starts.split(",") if args.extra_starts else []):
+        label, _, file = item.partition("=")
+        label, file = label.strip(), Path(file.strip())
+        if not file.is_absolute():
+            file = study / file
+        if not label or label in starts:
+            raise ValueError(f"--extra-starts: empty or repeated name {label!r}")
+        starts[label] = load_start(file, root, device)
+        extra[label] = str(file)
+        log(f"Extra start {label}: {file}" + ("" if moved(starts[label], root) else " (identical to the root)"))
     names = list(starts)
     if args.reference not in names:
         raise ValueError(f"--reference {args.reference!r} is not a start; starts: {names}")
-    log(f"Starts: {len(names) - 2} source specialists that moved, root, continued root; "
+    log(f"Starts: {len(names) - 2 - len(extra)} source specialists that moved, root, continued root, "
+        f"{len(extra)} extra {list(extra)}; "
         f"left out (step 0): {step0}")
     log(f"Fine-tuning: N = {args.n} support episodes, Adam lr {lr}, {passes} passes; {args.draws} draws; "
         f"{args.eval_episodes} evaluation episodes per {args.targets} dataset {val_keys}")
@@ -272,7 +304,8 @@ def main():
                                       "lr": lr, "passes": passes, "continued": str(args.continued),
                                       "starts": names, "step0": step0, "seed": seed, "shot": settings["shot"],
                                       "query": settings["query"],
-                                      **({"targets": "train", "support_classes": "val"} if on_train else {})}, match=True)
+                                      **({"targets": "train", "support_classes": "val"} if on_train else {}),
+                                      **({"extra_starts": extra} if extra else {})}, match=True)
 
     cfg = json.loads(args.config.read_text())
     cfg["shot"] = settings["shot"]
