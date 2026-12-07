@@ -42,6 +42,15 @@ is then the root (default; --reference continued is refused). Support draws use 
 e.g. SPT_ce=ce_models/SPT.pt,all_ce=ce_models/all.pt (paths relative to --study, or absolute; ce_train.py's format).
 Use a --tag for such runs, so earlier results stay.
 
+--bank a,b,c restricts the choice to those starts (e.g. the anchors of one anchor_bank.py run) and reports, against
+every start in --controls (default: continued; add the single-anchor controls), separately:
+  oracle       per-dataset best bank start, chosen and scored on the same episodes, minus the control
+  fixed        the best single bank start for all datasets (in-sample), minus the control
+  cross-fitted per-dataset choice made on one support draw and half of the evaluation episodes, scored on another
+               draw and the other half, minus the control on the same episodes
+  selection    cross-fitted choice minus the bank's own best fixed start (chosen on the same split)
+Results in bank_<names>.json; a report-only rerun can add or change --bank and --controls.
+
 The run is resumable (one file per dataset and draw). Once every file exists, a rerun only rebuilds the report,
 so --reference can be changed without new training.
 
@@ -104,7 +113,58 @@ def hindsight(G):
     return float(np.nanmax(G, 1).mean() - np.nanmax(np.nanmean(G, 0)))
 
 
-def report(out, val_keys, names, draws, reference, seed, mask_own=False):
+def bank_analysis(out, acc, names, keys, bank, controls):
+    """Choice restricted to the bank's starts, against each control; acc: draws x datasets x starts x episodes."""
+    missing = [b for b in bank + controls if b not in names]
+    if missing:
+        raise ValueError(f"--bank/--controls not among the starts: {missing}; starts: {names}")
+    draws, datasets, _, episodes = acc.shape
+    bank_acc = acc[:, :, [names.index(b) for b in bank], :]                  # draws x datasets x bank x episodes
+    control_acc = {c: acc[:, :, names.index(c), :] for c in controls}         # draws x datasets x episodes
+    half = episodes // 2
+    parts = (slice(0, half), slice(half, 2 * half))
+    rows = np.arange(datasets)
+    in_sample = bank_acc.mean(axis=(0, 3))                                    # datasets x bank
+    per, fixed = in_sample.argmax(1), int(in_sample.mean(0).argmax())
+    splits = [(r, t) for r in range(draws) for t in range(draws) if r != t] or [(0, 0)]
+    crossfit = {c: [] for c in controls}
+    selection = []
+    for r, t in splits:
+        for a, b in ((0, 1), (1, 0)):
+            chosen_on = bank_acc[r][..., parts[a]].mean(-1)
+            scored_on = bank_acc[t][..., parts[b]].mean(-1)
+            pick, pick_fixed = chosen_on.argmax(1), int(chosen_on.mean(0).argmax())
+            picked = scored_on[rows, pick]
+            selection.append(float((picked - scored_on[:, pick_fixed]).mean()))
+            for c in controls:
+                crossfit[c].append(float((picked - control_acc[c][t][..., parts[b]].mean(-1)).mean()))
+    result = {"bank": bank, "controls": controls, "datasets": keys,
+              "split_for_crossfit": "other draw + other half" if draws > 1 else "other half (one draw)",
+              "bank_mean_acc": dict(zip(bank, in_sample.mean(0).round(3).tolist())),
+              "best_fixed_bank_start": bank[fixed],
+              "in_sample_pick_per_dataset": {k: bank[p] for k, p in zip(keys, per)},
+              "selection_crossfit_minus_bank_fixed_pp": float(np.mean(selection)),
+              "selection_oracle_minus_bank_fixed_pp": float(in_sample.max(1).mean() - in_sample[:, fixed].mean())}
+    for c in controls:
+        c_mean = control_acc[c].mean(axis=(0, 2))
+        result[f"vs {c}"] = {"oracle_pp": float((in_sample.max(1) - c_mean).mean()),
+                             "fixed_pp": float((in_sample[:, fixed] - c_mean).mean()),
+                             "crossfit_pp": float(np.mean(crossfit[c])),
+                             "control_mean_acc": float(c_mean.mean())}
+    save_json(out / f"bank_{'_'.join(bank)}.json", result)
+    print(f"\nBank {bank} (choice only among these), mean accuracy: "
+          + ", ".join(f"{b} {v:.2f}%" for b, v in result["bank_mean_acc"].items()))
+    print(f"Selection inside the bank over its best fixed start ({result['best_fixed_bank_start']}): "
+          f"oracle {result['selection_oracle_minus_bank_fixed_pp']:+.2f} pp, "
+          f"cross-fitted {result['selection_crossfit_minus_bank_fixed_pp']:+.2f} pp")
+    for c in controls:
+        v = result[f"vs {c}"]
+        print(f"  vs {c} ({v['control_mean_acc']:.2f}%): oracle {v['oracle_pp']:+.2f} pp, "
+              f"fixed {v['fixed_pp']:+.2f} pp, cross-fitted {v['crossfit_pp']:+.2f} pp")
+    return result
+
+
+def report(out, val_keys, names, draws, reference, seed, mask_own=False, bank=None, controls=None):
     """Builds every table from the episode files (CPU only). mask_own: a start named like the target is not eligible."""
     if reference not in names:
         raise ValueError(f"--reference {reference!r} is not a start; starts: {names}")
@@ -202,6 +262,8 @@ def report(out, val_keys, names, draws, reference, seed, mask_own=False):
     print("Reading: if H is small, the specialist bank offers little reason for a router. If H is clear but the strict "
           "advantage is near 0, the winners do not survive a fresh draw. A clear strict advantage is the gain a "
           "selector (e.g. Task2Vec) could aim for.")
+    if bank:
+        bank_analysis(out, acc, names, val_keys, bank, controls or ["continued"])
     log("Saved to", out)
 
 
@@ -223,15 +285,19 @@ def main():
                         help="Start whose +ft is G = 0 (continued, root or a dataset); default continued (val targets), "
                              "root (train targets)")
     parser.add_argument("--only-specialists", default=None,
-                        help="Comma-separated source specialists to keep (default: every one that moved)")
+                        help="Comma-separated source specialists to keep, or none (default: every one that moved)")
     parser.add_argument("--extra-starts", default=None,
                         help="name=path,... extra starts (paths relative to --study or absolute)")
+    parser.add_argument("--bank", default=None, help="Comma-separated starts the choice is restricted to")
+    parser.add_argument("--controls", default="continued", help="Comma-separated starts the bank is compared with")
     parser.add_argument("--targets", choices=["val", "train"], default="val",
                         help="val: the 6 unseen val datasets (Phase 1); train: the 16 training datasets (Phase 3)")
     parser.add_argument("--tag", default="", help="Folder suffix, e.g. for another N or other fine-tuning settings")
     args = parser.parse_args()
 
     study = args.study
+    bank = [b.strip() for b in args.bank.split(",")] if args.bank else None
+    controls = [c.strip() for c in args.controls.split(",")]
     settings = json.loads((study / "settings.json").read_text())
     split = json.loads((study / "split.json").read_text())
     classes = json.loads((study / "class_split.json").read_text())
@@ -251,7 +317,7 @@ def main():
         if (saved["n"], saved["draws"], saved["eval_episodes"]) != (args.n, args.draws, args.eval_episodes):
             raise ValueError(f"{out} holds a run with other settings: {saved}")
         log("All episode files exist: report only")
-        report(out, val_keys, saved["starts"], args.draws, args.reference, seed, on_train)
+        report(out, val_keys, saved["starts"], args.draws, args.reference, seed, on_train, bank, controls)
         return
 
     if args.ft_lr is None or args.ft_passes is None:
@@ -267,7 +333,8 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     root = torch.load(study / "root.pt", map_location=device, weights_only=True)["model"]
     starts, step0 = {}, []
-    keep = None if args.only_specialists is None else [k.strip() for k in args.only_specialists.split(",")]
+    keep = (None if args.only_specialists is None else [] if args.only_specialists.strip().lower() in ("", "none")
+            else [k.strip() for k in args.only_specialists.split(",")])
     if keep is not None and not set(keep) <= set(train_keys):
         raise ValueError(f"--only-specialists must be training datasets: {sorted(set(keep) - set(train_keys))}")
     for k in sorted(train_keys if keep is None else keep):
@@ -365,7 +432,7 @@ def main():
                 f"{acc[f'{best}+ft'].mean() - ref:+.2f} pp")
             del arms, episodes
 
-    report(out, val_keys, names, args.draws, args.reference, seed, on_train)
+    report(out, val_keys, names, args.draws, args.reference, seed, on_train, bank, controls)
 
 
 if __name__ == "__main__":
