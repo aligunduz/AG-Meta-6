@@ -41,19 +41,42 @@ from run import optimize_episodes, paired_difference, save_json, save_state
 BLOCKS = ("conv1", "bn1", "layer1", "layer2", "layer3", "layer4")
 
 
-def protonet_logits(features, cfg):
-    support, query = features[:5 * cfg["shot"]], features[5 * cfg["shot"]:]
-    prototypes = support.reshape(5, cfg["shot"], -1).mean(1)
+def episode_shape(n_support, n_query, cfg):
+    """(way, shot) of an episode from its support and query sizes; queries per class are cfg["query"]."""
+    way, rest = divmod(n_query, cfg["query"])
+    if rest or way < 1 or n_support % way:
+        raise ValueError(f"Episode sizes {n_support} support / {n_query} query do not fit {cfg['query']} queries per class")
+    return way, n_support // way
+
+
+def protonet_logits(features, cfg, n_support=None):
+    """Negative squared distances of the query features to the class prototypes.
+
+    Support and query are class-major (class 0's images first). Without n_support the episode is 5-way with
+    cfg["shot"] shots (the original fixed protocol); with n_support, way and shot follow from the sizes, so any
+    way and shot work.
+    """
+    if n_support is None:
+        way, shot = 5, cfg["shot"]
+    else:
+        way, shot = episode_shape(n_support, len(features) - n_support, cfg)
+    support, query = features[:way * shot], features[way * shot:]
+    prototypes = support.reshape(way, shot, -1).mean(1)
     return -(query[:, None, :] - prototypes[None, :, :]).square().sum(-1)
 
 
+def query_targets(n_query, cfg, device):
+    """Class labels of a class-major query set with cfg["query"] images per class."""
+    return torch.arange(n_query // cfg["query"], device=device).repeat_interleave(cfg["query"])
+
+
 def protonet_step(model, optimizer, batches, cfg):
-    """One ProtoNet update over a batch of episodes."""
+    """One ProtoNet update over a batch of episodes (any way and shot)."""
     optimizer.zero_grad(set_to_none=True)
     total = 0.0
     for support, query, _ in batches:
-        logits = protonet_logits(model(torch.cat([support, query])), cfg)
-        targets = torch.arange(5, device=logits.device).repeat_interleave(cfg["query"])
+        logits = protonet_logits(model(torch.cat([support, query])), cfg, n_support=len(support))
+        targets = query_targets(len(query), cfg, logits.device)
         loss = F.cross_entropy(logits, targets)
         (loss / cfg["episodes_per_update"]).backward()
         total += loss.item()
@@ -64,9 +87,10 @@ def protonet_step(model, optimizer, batches, cfg):
 
 @torch.no_grad()
 def protonet_score(net, params, support, query, cfg):
-    """Nearest-prototype classification with the given weights; returns (loss, accuracy %)."""
-    logits = protonet_logits(functional_call(net, params, (torch.cat([support, query]),)), cfg)
-    targets = torch.arange(5, device=logits.device).repeat_interleave(cfg["query"])
+    """Nearest-prototype classification with the given weights (any way and shot); returns (loss, accuracy %)."""
+    logits = protonet_logits(functional_call(net, params, (torch.cat([support, query]),)), cfg,
+                             n_support=len(support))
+    targets = query_targets(len(query), cfg, logits.device)
     loss = F.cross_entropy(logits, targets)
     return loss, (logits.argmax(1) == targets).float().mean().item() * 100
 

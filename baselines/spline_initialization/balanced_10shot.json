@@ -1,0 +1,93 @@
+{
+  "domains": {
+    "large_animals": [
+      "BRD",
+      "DOG",
+      "AWA"
+    ],
+    "microscopy": [
+      "BCT",
+      "PNU",
+      "PRT"
+    ],
+    "vehicles": [
+      "CRS",
+      "APL",
+      "BTS"
+    ],
+    "plants": [
+      "FLW",
+      "PLT_NET",
+      "FNG"
+    ],
+    "human_actions": [
+      "SPT",
+      "ACT_40",
+      "ACT_410"
+    ],
+    "plant_diseases": [
+      "PLT_VIL",
+      "MED_LF",
+      "PLT_DOC"
+    ],
+    "remote_sensing": [
+      "RESISC",
+      "RSICB",
+      "RSD"
+    ],
+    "small_animals": [
+      "PLK",
+      "INS_2",
+      "INS"
+    ],
+    "manufacturing": [
+      "TEX",
+      "TEX_DTD",
+      "TEX_ALOT"
+    ],
+    "ocr": [
+      "MD_MIX",
+      "MD_5_BIS",
+      "MD_6"
+    ]
+  },
+  "fold_order": [
+    "large_animals",
+    "microscopy",
+    "vehicles",
+    "plants",
+    "human_actions",
+    "plant_diseases",
+    "remote_sensing",
+    "small_animals",
+    "manufacturing",
+    "ocr"
+  ],
+  "shot": 10,
+  "query": 15,
+  "inner_steps": 5,
+  "inner_lr": 0.01,
+  "outer_lr": 0.001,
+  "episodes_per_update": 2,
+  "root_updates": 1001,
+  "validate_every": 98,
+  "anchor_updates": 50,
+  "knot_episodes": 60,
+  "spline_dimensions": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "evaluation_episodes": 100,
+  "validation_episodes_per_domain": 40,
+  "eval_way": [
+    5,
+    20
+  ],
+  "eval_shot": [
+    1,
+    10
+  ]
+}

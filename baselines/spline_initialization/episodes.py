@@ -30,6 +30,16 @@ class Album:
     def __init__(self, folder, config, roles, include_test=False):
         self.groups = config["domains"]
         self.shot, self.query = config["shot"], config["query"]
+        # Variable episodes (val/test): ways and shots drawn per episode from these inclusive ranges.
+        self.way_range = tuple(config.get("eval_way", (5, 5)))
+        self.shot_range = tuple(config.get("eval_shot", (self.shot, self.shot)))
+        if self.way_range[0] < 2 or self.way_range[0] > self.way_range[1]:
+            raise ValueError(f"eval_way must be [low, high] with 2 <= low <= high, got {self.way_range}")
+        if self.shot_range[0] < 1 or self.shot_range[0] > self.shot_range[1]:
+            raise ValueError(f"eval_shot must be [low, high] with 1 <= low <= high, got {self.shot_range}")
+        # A class needs enough images for the largest shot plus the queries. The floor of 5 shots keeps the
+        # original rule (1-shot and 5-shot share the same eligible classes) unchanged for older configs.
+        self.max_shot = max(5, self.shot, self.shot_range[1])
         self.images, self.indices, self.classes = {}, {}, {}
         active = roles["source"] + roles["validation"]
         if include_test:
@@ -49,7 +59,7 @@ class Album:
                     raise ValueError(f"{key}: expected 128x128 RGB uint8 images and one class label per image")
                 self.images[key] = images
                 classes, counts = np.unique(labels, return_counts=True)
-                eligible = classes[counts >= 5 + self.query].tolist()
+                eligible = classes[counts >= self.max_shot + self.query].tolist()
                 self.indices[key] = {c: np.flatnonzero(labels == c) for c in eligible}
                 if domain in roles["source"]:
                     stream(config["class_split_seed"], key).shuffle(eligible)
@@ -61,16 +71,32 @@ class Album:
                     raise ValueError(f"{key}: too few eligible classes for five-way episodes in {pools.keys()}")
                 self.classes[key] = pools
 
-    def episode(self, domain, partition, rng, device):
+    def episode(self, domain, partition, rng, device, variable=False):
+        """A class-major episode: support [way * shot] and query [way * query] images.
+
+        variable=False: 5-way with the config's shot (training; the original protocol, same random draws as before).
+        variable=True: way drawn from eval_way (capped by the classes in the pool) and shot from eval_shot, then
+        the classes and images, all from rng.
+        """
         key = str(rng.choice(self.groups[domain]))
-        classes = rng.choice(self.classes[key][partition], size=5, replace=False).tolist()
-        draws = np.stack([rng.choice(self.indices[key][c], self.shot + self.query, replace=False)
+        pool = self.classes[key][partition]
+        if variable:
+            high = min(self.way_range[1], len(pool))
+            if high < self.way_range[0]:
+                raise ValueError(f"{key}/{partition}: {len(pool)} classes, fewer than the minimum way {self.way_range[0]}")
+            way = int(rng.integers(self.way_range[0], high + 1))
+            shot = int(rng.integers(self.shot_range[0], self.shot_range[1] + 1))
+        else:
+            way, shot = 5, self.shot
+        classes = rng.choice(pool, size=way, replace=False).tolist()
+        draws = np.stack([rng.choice(self.indices[key][c], shot + self.query, replace=False)
                           for c in classes])
-        support, query = draws[:, :self.shot], draws[:, self.shot:]
+        support, query = draws[:, :shot], draws[:, shot:]
 
         def tensor(indices):
             batch = self.images[key][indices.reshape(-1)]
             return torch.from_numpy(batch).permute(0, 3, 1, 2).to(device, dtype=torch.float32).div_(255)
 
-        metadata = {"dataset": key, "classes": classes, "support": support.tolist(), "query": query.tolist()}
+        metadata = {"dataset": key, "way": way, "shot": shot, "classes": classes, "support": support.tolist(),
+                    "query": query.tolist()}
         return tensor(support), tensor(query), metadata
