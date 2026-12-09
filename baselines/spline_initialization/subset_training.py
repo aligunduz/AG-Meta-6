@@ -44,6 +44,8 @@ def main():
     parser.add_argument("--study", required=True, type=Path, help="Output folder of root_study.py")
     parser.add_argument("--plan", required=True, type=Path, help="JSON: {target: {set name: [source datasets]}}")
     parser.add_argument("--reps", type=int, default=2)
+    parser.add_argument("--rep-list", default="", help="Run only these repeats, e.g. 1 (default: 0 .. --reps - 1); "
+                                                       "lets a second process run another repeat beside the first")
     parser.add_argument("--reference", default="all", help="Set every other set is compared with")
     parser.add_argument("--target-share", type=float, default=0.5, help="Share of each update's episodes from the target")
     parser.add_argument("--updates", type=int, default=5000)
@@ -114,12 +116,13 @@ def main():
     init = torch.load(study / "init.pt", map_location=device, weights_only=True)["model"]
     net = new_encoder(device)
     specialist_study.STEP = protomaml_step  # train_model's update rule
-    n_runs = sum(len(s) for s in plan.values()) * args.reps
+    reps = [int(r) for r in args.rep_list.split(",") if r.strip()] or list(range(args.reps))
+    n_runs = sum(len(s) for s in plan.values()) * len(reps)
     log(f"Subset training: {len(plan)} targets, {n_runs} runs; {n_target} of {epu} episodes per update from the "
         f"target; FO-Proto-MAML lr {lr}, checks every {args.every[0]}, up to {args.updates[0]} updates")
 
     for target, sets in plan.items():
-        for rep in range(args.reps):
+        for rep in reps:
             tag = [f"rep{rep}"] if rep else []
             for set_name, sources in sets.items():
                 name = f"{target}__{set_name}__r{rep}"
