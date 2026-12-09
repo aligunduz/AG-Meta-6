@@ -1,11 +1,12 @@
-"""Train a target on its own data plus a chosen set of source datasets, with a fixed share of target episodes.
+"""Train a target on its own data plus a chosen set of source datasets (fixed target share, or equal turns).
 
 Tests whether the choice of training sources matters for a target j, with the amount of target training held
 fixed. For each target and each named source set in --plan (a JSON file):
 
     {"PLT_VIL": {"alone": [], "all": ["ACT_40", ...], "minus_harmful": [...], "minus_random": [...]}, ...}
 
-FO-Proto-MAML from the study's init.pt (as pair_transfer.py). Per update, round(--target-share * episodes per update)
+FO-Proto-MAML from the study's init.pt (as pair_transfer.py). --mix uniform: the target and the set's datasets take
+equal turns in shuffled cycles, as in the root and pool runs (outputs in subset_training_uniform/). --mix share (default): per update, round(--target-share * episodes per update)
 episodes come from the target's train classes (at least one) and the rest from the set's datasets in seeded cycles;
 an empty set trains on the target alone. Target episodes come from the same streams for every set of a repeat
 (common random numbers), so sets differ only in their source episodes. --reps repeats use other streams.
@@ -47,7 +48,10 @@ def main():
     parser.add_argument("--rep-list", default="", help="Run only these repeats, e.g. 1 (default: 0 .. --reps - 1); "
                                                        "lets a second process run another repeat beside the first")
     parser.add_argument("--reference", default="all", help="Set every other set is compared with")
-    parser.add_argument("--target-share", type=float, default=0.5, help="Share of each update's episodes from the target")
+    parser.add_argument("--mix", choices=("share", "uniform"), default="share",
+                        help="share: --target-share of each update from the target, the rest from the set; uniform: the "
+                             "target and its set's datasets take equal turns in shuffled cycles, as the root and pool runs")
+    parser.add_argument("--target-share", type=float, default=0.5, help="With --mix share: share of each update from the target")
     parser.add_argument("--updates", type=int, default=5000)
     parser.add_argument("--validate-every", type=int, default=100)
     parser.add_argument("--patience", type=int, default=6)
@@ -82,18 +86,20 @@ def main():
         for name, sources in sets.items():
             if set(sources) - set(role) or target in sources or len(set(sources)) != len(sources):
                 raise ValueError(f"{target}/{name}: sources must be distinct known datasets other than the target")
-            if sources and n_target == epu:
+            if sources and n_target == epu and args.mix == "share":
                 raise ValueError(f"{target}/{name}: --target-share leaves no source episodes")
         if args.reference not in sets:
             raise ValueError(f"{target}: the plan has no set named {args.reference!r} (--reference)")
     keys = sorted({k for t, sets in plan.items() for k in [t, *[s for v in sets.values() for s in v]]})
 
-    out = study / "subset_training"
+    out = study / ("subset_training" if args.mix == "share" else "subset_training_uniform")
     (out / "models").mkdir(parents=True, exist_ok=True)
     (out / "episodes").mkdir(exist_ok=True)
     save_json(out / "settings.json", {"learner": "fo-proto-maml", "inner_steps": cfg["inner_steps"],
                                       "inner_lr": cfg["inner_lr"], "outer_lr": lr, "episodes_per_update": epu,
-                                      "target_episodes_per_update": n_target, "updates": args.updates[0],
+                                      "updates": args.updates[0],
+                                      **({"target_episodes_per_update": n_target} if args.mix == "share"
+                                         else {"mix": "uniform"}),
                                       "validate_every": args.every[0], "patience": args.patience[0],
                                       "val_episodes": args.val_episodes, "test_episodes": args.test_episodes,
                                       "seed": seed, "start": "study init.pt"}, match=True)
@@ -118,8 +124,10 @@ def main():
     specialist_study.STEP = protomaml_step  # train_model's update rule
     reps = [int(r) for r in args.rep_list.split(",") if r.strip()] or list(range(args.reps))
     n_runs = sum(len(s) for s in plan.values()) * len(reps)
-    log(f"Subset training: {len(plan)} targets, {n_runs} runs; {n_target} of {epu} episodes per update from the "
-        f"target; FO-Proto-MAML lr {lr}, checks every {args.every[0]}, up to {args.updates[0]} updates")
+    mix_text = (f"{n_target} of {epu} episodes per update from the target" if args.mix == "share"
+                else "target and sources in equal turns")
+    log(f"Subset training: {len(plan)} targets, {n_runs} runs; {mix_text}; FO-Proto-MAML lr {lr}, "
+        f"checks every {args.every[0]}, up to {args.updates[0]} updates")
 
     for target, sets in plan.items():
         for rep in reps:
@@ -131,7 +139,15 @@ def main():
                     continue
                 sources = sorted(sources)
 
-                def sampler(step):
+                def uniform_sampler(step):  # as the root and pool runs: datasets in shuffled cycles, equal turns
+                    datasets = sorted([target, *sources])
+                    for e in range(epu):
+                        pos = (step - 1) * epu + e
+                        cycle, index = divmod(pos, len(datasets))
+                        key = str(stream(seed, "subset order", *tag, target, set_name, cycle).permutation(datasets)[index])
+                        yield album.episode(key, "train", stream(seed, "subset source", *tag, key, cycle), device)
+
+                def share_sampler(step):
                     for e in range(n_target if sources else epu):
                         t_pos = (step - 1) * (n_target if sources else epu) + e
                         yield album.episode(target, "train", stream(seed, "subset target", *tag, target, t_pos), device)
@@ -149,6 +165,7 @@ def main():
                     model.train()
                     return float(np.mean([r[0] for r in rows]))
 
+                sampler = uniform_sampler if args.mix == "uniform" else share_sampler
                 saved = train_model(name, net, init, lr, cfg, args, device, out / "models" / f"{name}.pt", sampler,
                                     validate)
                 net.load_state_dict(saved["model"])
