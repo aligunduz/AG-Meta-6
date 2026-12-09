@@ -21,7 +21,8 @@ Training episodes are 5-way with the config's shot; checkpoints and scores use v
 
 --targets: comma-separated datasets, or train / val / test / all (roles from split.json); alone runs for each.
 --pairs: comma-separated target:source pairs (e.g. MD_6:MD_5_BIS); pair runs for each, needs the target's alone
-run for B (it is trained first if missing). --seed-tag changes the training episode streams (a second seed for a
+run for B (it is trained first if missing, unless --skip-alone: then another process trains it and the report
+shows B once it exists). --seed-tag changes the training episode streams (a second seed for a
 pair's sign check); the init, checkpoint and score episodes stay the same.
 Test datasets may be trained and scored (their own-alone results are the final control), but they must not be used
 to choose screens, pairs or thresholds: the report marks their role.
@@ -127,6 +128,9 @@ def main():
     parser.add_argument("--test-episodes", type=int, default=200, help="Variable episodes of the target's test classes")
     parser.add_argument("--lr", type=float, default=None, help="Outer Adam learning rate (default: the config's outer_lr)")
     parser.add_argument("--seed-tag", default="", help="Second seed: other training episode streams, own folder")
+    parser.add_argument("--skip-alone", action="store_true",
+                        help="Do not train missing alone runs of pair targets (another process is training them); "
+                             "B is reported once the alone run exists")
     args = parser.parse_args()
     # specialist_study.train_model reads index 0 for a non-root model
     args.updates, args.every, args.patience = ((args.updates,) * 2, (args.validate_every,) * 2, (args.patience,) * 2)
@@ -163,9 +167,9 @@ def main():
             raise ValueError(f"Bad pair {item!r}: use target:source with two different known datasets")
         pairs.append((target, source))
     for target, _ in pairs:  # B needs the target's alone run
-        if target not in targets:
+        if target not in targets and not args.skip_alone:
             targets.append(target)
-    if not targets:
+    if not targets and not pairs:
         raise ValueError("Give --targets and/or --pairs")
 
     out = study / ("pair_transfer" + (f"_{args.seed_tag}" if args.seed_tag else ""))
