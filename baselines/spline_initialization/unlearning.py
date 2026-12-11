@@ -26,8 +26,11 @@ Diagnostics (--no-diag to skip), at the chosen s, per list S:
   cosine.csv  cos(tau_S, -g_i) for every source i, g_i the mean FO-Proto-MAML gradient at theta_all over
               --grad-episodes training episodes of i; a direction specific to S is high for i in S only
 
-Outputs in <study>/unlearning/ (resumable per target and repeat):
+Outputs in <study>/unlearning/ (resumable per target and repeat). Every target and repeat writes its own files, so
+runtimes may run different --targets at the same time; each run's report covers every finished run in the folder,
+so the runtime that finishes last writes the complete report:
   runs/<target>__r<rep>.json      chosen (s, l) per fold and list, lists, val accuracies
+  parts/<target>__r<rep>__<name>.csv   that run's candidates, line and cosine rows (merged into the files below)
   candidates.csv                  val accuracy of every (s, l), per target, repeat, fold and list
   episodes/<target>__<arm>__f<k>__r<rep>.csv   accuracy, way, shot of every score episode
   report.csv                      per target, fold, repeat: test of each arm; paired differences with 95% CIs
@@ -58,6 +61,13 @@ def floats(text):
 
 def ints(text):
     return [int(x) for x in text.split(",") if x.strip()]
+
+
+def write_csv(frame, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(f".{os.getpid()}.tmp")
+    frame.to_csv(temp, index=False)
+    os.replace(temp, path)
 
 
 def main():
@@ -294,42 +304,42 @@ def main():
                 log(f"{t} r{rep}: diagnostics done")
 
             for name, rows in (("candidates", cand_rows), ("line", line_rows), ("cosine", cos_rows)):
-                if rows:
-                    path = out / f"{name}.csv"
-                    old = pd.read_csv(path) if path.is_file() else pd.DataFrame()
-                    if len(old):
-                        old = old[~((old["target"] == t) & (old["rep"] == rep))]
-                    pd.concat([old, pd.DataFrame(rows)], ignore_index=True).round(4).to_csv(path, index=False)
+                if rows:  # one file per target and repeat, so runtimes on other targets never collide
+                    write_csv(pd.DataFrame(rows).round(4), out / "parts" / f"{t}__r{rep}__{name}.csv")
             save_json(run_path, record)
             del taus, theta
 
-    # ---------------- report over every finished run ----------------
+    # ---------------- report over every finished run in the folder (any runtime's targets) ----------------
+    for name in ("candidates", "line", "cosine"):
+        parts = sorted((out / "parts").glob(f"*__{name}.csv"))
+        if parts:
+            write_csv(pd.concat([pd.read_csv(p) for p in parts], ignore_index=True), out / f"{name}.csv")
     report = []
-    for t in targets:
-        for rep in reps:
-            for k in folds:
-                files = {arm: out / "episodes" / f"{t}__{arm}__f{k}__r{rep}.csv"
-                         for arm in ("all", "minus_harmful", "minus_random", "unlearn_harmful", "unlearn_random")}
-                run_path = out / "runs" / f"{t}__r{rep}.json"
-                if not run_path.is_file() or not all(p.is_file() for p in files.values()):
-                    continue
-                acc = {arm: pd.read_csv(p)["accuracy"].values for arm, p in files.items()}
-                choice = json.loads(run_path.read_text())["folds"][str(k)]
-                row = {"target": t, "fold": k, "scored_on": HALF[k], "rep": rep,
-                       "s_harmful": choice["harmful"]["s"], "lam_harmful": choice["harmful"]["lam"],
-                       "s_random": choice["random"]["s"], "lam_random": choice["random"]["lam"],
-                       **{arm: round(float(a.mean()), 2) for arm, a in acc.items()}}
-                for a, b in (("unlearn_harmful", "all"), ("unlearn_random", "all"),
-                             ("unlearn_harmful", "unlearn_random"), ("minus_harmful", "all"),
-                             ("unlearn_harmful", "minus_harmful")):
-                    d = paired_difference(acc[a], acc[b], stream(seed, "bootstrap unlearning", t, k, rep, a, b))
-                    row[f"{a}-{b}"] = round(d["mean_pp"], 2)
-                    row[f"{a}-{b} ci"] = f"[{d['ci95_pp'][0]:.1f}, {d['ci95_pp'][1]:.1f}]"
-                report.append(row)
+    for run_path in sorted((out / "runs").glob("*.json")):
+        record = json.loads(run_path.read_text())
+        t, rep = record["target"], int(record["rep"])
+        for fold_key, choice in sorted(record["folds"].items()):
+            k = int(fold_key)
+            files = {arm: out / "episodes" / f"{t}__{arm}__f{k}__r{rep}.csv"
+                     for arm in ("all", "minus_harmful", "minus_random", "unlearn_harmful", "unlearn_random")}
+            if not all(p.is_file() for p in files.values()):
+                continue
+            acc = {arm: pd.read_csv(p)["accuracy"].values for arm, p in files.items()}
+            row = {"target": t, "fold": k, "scored_on": HALF[k], "rep": rep,
+                   "s_harmful": choice["harmful"]["s"], "lam_harmful": choice["harmful"]["lam"],
+                   "s_random": choice["random"]["s"], "lam_random": choice["random"]["lam"],
+                   **{arm: round(float(a.mean()), 2) for arm, a in acc.items()}}
+            for a, b in (("unlearn_harmful", "all"), ("unlearn_random", "all"),
+                         ("unlearn_harmful", "unlearn_random"), ("minus_harmful", "all"),
+                         ("unlearn_harmful", "minus_harmful")):
+                d = paired_difference(acc[a], acc[b], stream(seed, "bootstrap unlearning", t, k, rep, a, b))
+                row[f"{a}-{b}"] = round(d["mean_pp"], 2)
+                row[f"{a}-{b} ci"] = f"[{d['ci95_pp'][0]:.1f}, {d['ci95_pp'][1]:.1f}]"
+            report.append(row)
     if not report:
         return
     table = pd.DataFrame(report)
-    table.to_csv(out / "report.csv", index=False)
+    write_csv(table, out / "report.csv")
     summary = []
     for t, g in table.groupby("target"):
         uh, ur = g["unlearn_harmful-all"].mean(), g["unlearn_random-all"].mean()
@@ -339,14 +349,14 @@ def main():
                         "unlearn_harmful-unlearn_random": hr, "minus_harmful-all": mh,
                         "recovery": uh / mh if mh > 0 else float("nan")})
     summary = pd.DataFrame(summary)
-    summary.round(3).to_csv(out / "summary.csv", index=False)
+    write_csv(summary.round(3), out / "summary.csv")
     with pd.option_context("display.width", 250, "display.max_columns", None, "display.max_rows", None):
         print("\n" + table.to_string(index=False))
         print("\n" + summary.round(2).to_string(index=False))
-    works = len(summary) == len(targets) and bool((summary["unlearn_harmful-all"] > 0).all()
-                                                  and (summary["unlearn_harmful-unlearn_random"] > 0).all())
+    works = bool((summary["unlearn_harmful-all"] > 0).all() and (summary["unlearn_harmful-unlearn_random"] > 0).all())
     replaces = works and bool((summary["recovery"] >= 0.5).all())
-    log(f"Rule: works {works}; recovers at least half of minus_harmful's gain on every target {replaces}")
+    log(f"Rule over {', '.join(summary['target'])}: works {works}; "
+        f"recovers at least half of minus_harmful's gain on every target {replaces}")
     log("Saved to", out)
 
 
