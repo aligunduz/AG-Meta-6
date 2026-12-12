@@ -16,7 +16,8 @@ Score: --test-episodes variable episodes of the target's test classes, the same 
 so every set, repeat and earlier alone, pair and pool run of the target is paired episode by episode.
 --learner protonet trains ProtoNet instead (specialist_study.protonet_step: nearest-prototype loss, same Adam,
 clipping and budget) and checkpoints and scores it with prototypes only (no inner steps), on the same episodes;
-its outputs go to a folder of their own (subset_training[_uniform]_protonet/).
+its outputs go to a folder of their own (subset_training[_uniform]_protonet/). --tag adds a suffix to the output
+folder, for runs whose settings differ from an existing folder's (e.g. --tag t50: subset_training_t50/).
 
 Outputs in <study>/subset_training/ (resumable per run <target>__<set>__r<rep>):
   models/, episodes/<run>.csv (accuracy, way, shot)
@@ -63,6 +64,7 @@ def main():
     parser.add_argument("--lr", type=float, default=None, help="Outer Adam learning rate (default: the config's outer_lr)")
     parser.add_argument("--learner", choices=("protomaml", "protonet"), default="protomaml",
                         help="protomaml: FO-Proto-MAML (default); protonet: ProtoNet, scored with prototypes only")
+    parser.add_argument("--tag", default="", help="Suffix of the output folder (runs with other settings, e.g. t50)")
     args = parser.parse_args()
     # specialist_study.train_model reads index 0 for a non-root model
     args.updates, args.every, args.patience = ((args.updates,) * 2, (args.validate_every,) * 2, (args.patience,) * 2)
@@ -101,7 +103,7 @@ def main():
     # how checkpoints and scores adapt to an episode: FO-Proto-MAML's inner loop, or prototypes only for ProtoNet
     ecfg = {**cfg, "inner_steps": 0} if protonet else cfg
     out = study / (("subset_training" if args.mix == "share" else "subset_training_uniform")
-                   + ("_protonet" if protonet else ""))
+                   + ("_protonet" if protonet else "") + (f"_{args.tag}" if args.tag else ""))
     (out / "models").mkdir(parents=True, exist_ok=True)
     (out / "episodes").mkdir(exist_ok=True)
     learner_settings = ({"learner": "protonet", "eval": "prototypes only"} if protonet else
