@@ -14,6 +14,9 @@ Checkpoint: every --validate-every updates on --val-episodes variable episodes o
 same episodes as pair_transfer.py ("pair val"); step 0 is a candidate; patience --patience; at most --updates.
 Score: --test-episodes variable episodes of the target's test classes, the same as pair_transfer.py ("pair test"),
 so every set, repeat and earlier alone, pair and pool run of the target is paired episode by episode.
+--learner protonet trains ProtoNet instead (specialist_study.protonet_step: nearest-prototype loss, same Adam,
+clipping and budget) and checkpoints and scores it with prototypes only (no inner steps), on the same episodes;
+its outputs go to a folder of their own (subset_training[_uniform]_protonet/).
 
 Outputs in <study>/subset_training/ (resumable per run <target>__<set>__r<rep>):
   models/, episodes/<run>.csv (accuracy, way, shot)
@@ -35,7 +38,7 @@ from episodes import Album, stream
 from learner import new_encoder
 from pair_transfer import protomaml_step, score_episodes
 from run import paired_difference, save_json
-from specialist_study import log, train_model
+from specialist_study import log, protonet_step, train_model
 
 
 def main():
@@ -58,6 +61,8 @@ def main():
     parser.add_argument("--val-episodes", type=int, default=50)
     parser.add_argument("--test-episodes", type=int, default=200)
     parser.add_argument("--lr", type=float, default=None, help="Outer Adam learning rate (default: the config's outer_lr)")
+    parser.add_argument("--learner", choices=("protomaml", "protonet"), default="protomaml",
+                        help="protomaml: FO-Proto-MAML (default); protonet: ProtoNet, scored with prototypes only")
     args = parser.parse_args()
     # specialist_study.train_model reads index 0 for a non-root model
     args.updates, args.every, args.patience = ((args.updates,) * 2, (args.validate_every,) * 2, (args.patience,) * 2)
@@ -92,11 +97,16 @@ def main():
             raise ValueError(f"{target}: the plan has no set named {args.reference!r} (--reference)")
     keys = sorted({k for t, sets in plan.items() for k in [t, *[s for v in sets.values() for s in v]]})
 
-    out = study / ("subset_training" if args.mix == "share" else "subset_training_uniform")
+    protonet = args.learner == "protonet"
+    # how checkpoints and scores adapt to an episode: FO-Proto-MAML's inner loop, or prototypes only for ProtoNet
+    ecfg = {**cfg, "inner_steps": 0} if protonet else cfg
+    out = study / (("subset_training" if args.mix == "share" else "subset_training_uniform")
+                   + ("_protonet" if protonet else ""))
     (out / "models").mkdir(parents=True, exist_ok=True)
     (out / "episodes").mkdir(exist_ok=True)
-    save_json(out / "settings.json", {"learner": "fo-proto-maml", "inner_steps": cfg["inner_steps"],
-                                      "inner_lr": cfg["inner_lr"], "outer_lr": lr, "episodes_per_update": epu,
+    learner_settings = ({"learner": "protonet", "eval": "prototypes only"} if protonet else
+                        {"learner": "fo-proto-maml", "inner_steps": cfg["inner_steps"], "inner_lr": cfg["inner_lr"]})
+    save_json(out / "settings.json", {**learner_settings, "outer_lr": lr, "episodes_per_update": epu,
                                       "updates": args.updates[0],
                                       **({"target_episodes_per_update": n_target} if args.mix == "share"
                                          else {"mix": "uniform"}),
@@ -121,12 +131,13 @@ def main():
         album.classes[k] = classes[k]
     init = torch.load(study / "init.pt", map_location=device, weights_only=True)["model"]
     net = new_encoder(device)
-    specialist_study.STEP = protomaml_step  # train_model's update rule
+    specialist_study.STEP = protonet_step if protonet else protomaml_step  # train_model's update rule
     reps = [int(r) for r in args.rep_list.split(",") if r.strip()] or list(range(args.reps))
     n_runs = sum(len(s) for s in plan.values()) * len(reps)
     mix_text = (f"{n_target} of {epu} episodes per update from the target" if args.mix == "share"
                 else "target and sources in equal turns")
-    log(f"Subset training: {len(plan)} targets, {n_runs} runs; {mix_text}; FO-Proto-MAML lr {lr}, "
+    log(f"Subset training: {len(plan)} targets, {n_runs} runs; {mix_text}; "
+        f"{'ProtoNet' if protonet else 'FO-Proto-MAML'} lr {lr}, "
         f"checks every {args.every[0]}, up to {args.updates[0]} updates")
 
     for target, sets in plan.items():
@@ -160,7 +171,7 @@ def main():
 
                 def validate(model):
                     model.eval()
-                    rows = score_episodes(model, album, cfg, target, "val", stream(seed, "pair val", target),
+                    rows = score_episodes(model, album, ecfg, target, "val", stream(seed, "pair val", target),
                                           args.val_episodes, device)
                     model.train()
                     return float(np.mean([r[0] for r in rows]))
@@ -170,7 +181,7 @@ def main():
                                     validate)
                 net.load_state_dict(saved["model"])
                 net.eval()
-                rows = score_episodes(net, album, cfg, target, "test", stream(seed, "pair test", target),
+                rows = score_episodes(net, album, ecfg, target, "test", stream(seed, "pair test", target),
                                       args.test_episodes, device)
                 temp = path.with_suffix(".tmp.csv")
                 pd.DataFrame(rows, columns=["accuracy", "way", "shot"]).round(4).to_csv(temp, index=False)
