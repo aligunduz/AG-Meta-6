@@ -19,6 +19,8 @@ training stops after --root-patience checks without improvement (specialist_stud
 Outputs in <output>/unseen_study/protonet_seed<seed>_split<split_seed>[_<train_set>]_<shot>shot_var/, in the same
 format as unseen_study.py, so the later scripts can read the folder: settings.json, split.json, class_split.json,
 init.pt, root.pt (model, step, val_pct, history), root_curve.json. Resumable.
+--split-from reuses an older study's split.json (same dataset roles) instead of drawing one; an init.pt already in
+the output folder (e.g. copied from that study) is used as it is.
 Validation accuracy on variable-way episodes is not on the scale of the earlier 5-way studies: compare roots only
 within this protocol.
 """
@@ -71,8 +73,12 @@ def main():
     parser.add_argument("--config", required=True, type=Path, help="e.g. balanced_10shot.json (shot, eval_way, eval_shot)")
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--neutral-embeddings", required=True, type=Path,
-                        help="npz with 'means' (30 x 512) and 'datasets' from the neutral ProtoNet")
+    parser.add_argument("--neutral-embeddings", type=Path, default=None,
+                        help="npz with 'means' (30 x 512) and 'datasets' from the neutral ProtoNet "
+                             "(required unless --split-from)")
+    parser.add_argument("--split-from", type=Path, default=None,
+                        help="An older study folder: reuse its split.json (the same train / val / test datasets) "
+                             "instead of drawing the split; e.g. a rerun on rebuilt data with other class counts")
     parser.add_argument("--seed", type=int, default=93, help="Init, class split and episodes")
     parser.add_argument("--split-seed", type=int, default=93, help="Dataset-level split")
     parser.add_argument("--train-set", default="random",
@@ -118,6 +124,10 @@ def main():
                 "episodes_per_update": cfg["episodes_per_update"]}
     if fixed_train is not None:
         settings["train_set"] = sorted(fixed_train)
+    if args.split_from is not None:
+        settings["split_from"] = str(args.split_from)
+    elif args.neutral_embeddings is None:
+        raise ValueError("Give --neutral-embeddings, or --split-from to reuse an older study's split")
     save_json(out / "settings.json", settings, match=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -127,15 +137,21 @@ def main():
     classes = split_classes(album, keys, args.seed, args.test_fraction, args.val_fraction)
     save_json(out / "class_split.json", classes, match=True)
 
-    neutral = np.load(args.neutral_embeddings, allow_pickle=False)
-    order = {str(k): i for i, k in enumerate(neutral["datasets"])}
-    if set(order) != set(keys):
-        raise ValueError("The neutral embeddings must cover exactly the config's datasets")
-    means = neutral["means"][[order[k] for k in keys]]
-    if fixed_train is None:
-        split = make_split(keys, means, {k: len(classes[k]["train"]) for k in keys}, args.split_seed)
+    if args.split_from is not None:  # the same dataset roles as the older study
+        split = json.loads((args.split_from / "split.json").read_text())
+        roles = [k for role in ("train", "val", "test") for k in split[role]]
+        if sorted(roles) != keys:
+            raise ValueError(f"{args.split_from}/split.json does not cover exactly the config's datasets once")
     else:
-        split = fixed_split(keys, means, fixed_train, set_name, args.split_seed)
+        neutral = np.load(args.neutral_embeddings, allow_pickle=False)
+        order = {str(k): i for i, k in enumerate(neutral["datasets"])}
+        if set(order) != set(keys):
+            raise ValueError("The neutral embeddings must cover exactly the config's datasets")
+        means = neutral["means"][[order[k] for k in keys]]
+        if fixed_train is None:
+            split = make_split(keys, means, {k: len(classes[k]["train"]) for k in keys}, args.split_seed)
+        else:
+            split = fixed_split(keys, means, fixed_train, set_name, args.split_seed)
     save_json(out / "split.json", split, match=True)
     train_keys = split["train"]
     log(f"Split (seed {args.split_seed}): train {len(train_keys)}, val {split['val']}, test {split['test']}")
