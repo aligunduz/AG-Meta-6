@@ -236,14 +236,25 @@ def main():
         if csv.name.endswith(".tmp.csv"):
             continue
         target, _, source = csv.stem.partition("__")
-        saved = torch.load(out / "models" / f"{csv.stem}.pt", map_location="cpu", weights_only=True)
-        acc = pd.read_csv(csv)["accuracy"].values
+        # other runtimes write into the same folder on Drive: a run whose files cannot be read here (not synced
+        # yet, or lost when Drive was full) is left out of this report instead of stopping it
+        try:
+            saved = torch.load(out / "models" / f"{csv.stem}.pt", map_location="cpu", weights_only=True)
+            acc = pd.read_csv(csv)["accuracy"].values
+        except Exception as error:
+            log(f"Report: skipping {csv.stem} ({type(error).__name__}: {error})")
+            continue
         row = {"target": target, "source": source, "target_role": role[target],
                "source_role": role.get(source, ""), "best_step": int(saved["step"]),
                "val_pct": float(saved["val_pct"]), "test_pct": float(acc.mean())}
         alone = out / "episodes" / f"{target}__alone.csv"
-        if source != "alone" and alone.is_file():
-            d = paired_difference(acc, pd.read_csv(alone)["accuracy"].values, stream(seed, "bootstrap pair", csv.stem))
+        try:
+            alone_acc = pd.read_csv(alone)["accuracy"].values if source != "alone" and alone.is_file() else None
+        except Exception as error:
+            log(f"Report: no B for {csv.stem} ({type(error).__name__}: {error})")
+            alone_acc = None
+        if alone_acc is not None and len(alone_acc) == len(acc):
+            d = paired_difference(acc, alone_acc, stream(seed, "bootstrap pair", csv.stem))
             row.update({"B_pp": d["mean_pp"], "ci_low": d["ci95_pp"][0], "ci_high": d["ci95_pp"][1],
                         "sign": int(d["ci95_pp"][0] > 0) - int(d["ci95_pp"][1] < 0)})
         report.append(row)
