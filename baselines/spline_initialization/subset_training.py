@@ -197,15 +197,27 @@ def main():
         if csv.name.endswith(".tmp.csv"):
             continue
         target, set_name, rep = csv.stem.split("__")
-        acc = pd.read_csv(csv)["accuracy"].values
-        saved = torch.load(out / "models" / f"{csv.stem}.pt", map_location="cpu", weights_only=True)
+        # other runtimes write into the same folder on Drive: a run whose files have not fully synced here yet
+        # (e.g. its CSV is visible but its model is not) is left out of this report instead of stopping it
+        try:
+            acc = pd.read_csv(csv)["accuracy"].values
+            saved = torch.load(out / "models" / f"{csv.stem}.pt", map_location="cpu", weights_only=True)
+        except Exception as error:
+            log(f"Report: skipping {csv.stem} ({type(error).__name__}: {error})")
+            continue
         row = {"target": target, "set": set_name, "rep": int(rep[1:]),
                "n_sources": len(merged.get(target, {}).get(set_name, [])), "best_step": int(saved["step"]),
                "val_pct": float(saved["val_pct"]), "test_pct": float(acc.mean())}
         ref = out / "episodes" / f"{target}__{args.reference}__{rep}.csv"
         if set_name != args.reference and ref.is_file():
-            d = paired_difference(acc, pd.read_csv(ref)["accuracy"].values, stream(seed, "bootstrap subset", csv.stem))
-            row.update({"diff_pp": d["mean_pp"], "ci_low": d["ci95_pp"][0], "ci_high": d["ci95_pp"][1]})
+            try:
+                ref_acc = pd.read_csv(ref)["accuracy"].values
+            except Exception as error:
+                log(f"Report: no reference difference for {csv.stem} ({type(error).__name__}: {error})")
+                ref_acc = None
+            if ref_acc is not None and len(ref_acc) == len(acc):
+                d = paired_difference(acc, ref_acc, stream(seed, "bootstrap subset", csv.stem))
+                row.update({"diff_pp": d["mean_pp"], "ci_low": d["ci95_pp"][0], "ci_high": d["ci95_pp"][1]})
         report.append(row)
     if not report:
         return
