@@ -25,6 +25,7 @@ specialists to its subfolder specialists_from_<start>/, so both starts can sit s
 """
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -133,7 +134,16 @@ def train_model(name, net, start_state, lr, cfg, args, device, path, sampler, va
         saved = torch.load(path, map_location=device, weights_only=True)
         log(f"{name}: loaded (best step {saved['step']}, val {saved['val_pct']:.2f}%)")
         return saved
-    progress = path.with_name(path.stem + "_progress.pt")
+    # AGM_PROGRESS_DIR (e.g. /content/agm_progress in Colab) keeps the large mid-run checkpoints (model, Adam
+    # state and best weights, saved at every check) on the runtime's own disk: on Drive each overwrite and the
+    # final delete send a copy to the trash, which fills the Drive. The cost: a run cut off by a disconnect
+    # restarts from step 0 in a new runtime. Unset, they stay next to the model as before.
+    progress_dir = os.environ.get("AGM_PROGRESS_DIR")
+    if progress_dir:
+        progress = Path(progress_dir) / path.parent.parent.name / (path.stem + "_progress.pt")
+        progress.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        progress = path.with_name(path.stem + "_progress.pt")
     net.load_state_dict(start_state)
     net.train()
     optimizer = torch.optim.Adam(net.parameters(), lr=lr)
